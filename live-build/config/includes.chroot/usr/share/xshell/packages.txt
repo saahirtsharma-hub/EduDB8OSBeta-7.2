@@ -1,0 +1,6 @@
+pipewire
+pipewire-pulse
+wireplumber
+brightnessctl
+grim
+wl-clipboard

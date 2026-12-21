@@ -1,0 +1,2585 @@
+#!/usr/bin/env python3
+"""xshelld - serves the shell UI on 127.0.0.1:8081 and exposes launch + .deb store APIs.
+Every POST needs the per-boot token (only the shell page contains it), the exact Origin and Host."""
+import ast, configparser, datetime, getpass, glob, hashlib, io, json, math, os, platform, re, secrets, shutil, signal, subprocess, sys, tarfile, tempfile, threading, time, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+WEB = os.environ.get("XSHELL_WEB", "/usr/share/xshell")
+PORT = int(os.environ.get("XSHELL_PORT", "8081"))
+TOKEN = secrets.token_hex(16)
+PKG = re.compile(r"^[a-z0-9][a-z0-9+.\-]{1,100}$")
+QRY = re.compile(r"^[A-Za-z0-9+.\- ]{2,40}$")
+REPO = "saahirtsharma-hub/EduDB8OSBeta-3"
+try:
+    REPO = open("/etc/xshell/repo").read().strip() or REPO
+except OSError:
+    pass
+BRANCH = "main"
+INC = "live-build/config/includes.chroot/"
+TARBALL = os.environ.get("XSHELL_TARBALL") or f"https://codeload.github.com/{REPO}/tar.gz/refs/heads/{BRANCH}"
+VERFILE = os.environ.get("XSHELL_VERSION_URL") or f"https://raw.githubusercontent.com/{REPO}/{BRANCH}/{INC}usr/share/xshell/VERSION"
+ROOT = os.environ.get("XSHELL_UPDATE_ROOT", "")
+SEG = re.compile(r"^[A-Za-z0-9._-]+$")
+LOCK = threading.Lock()
+VER_DEST = "/usr/share/xshell/VERSION"
+CMDS = {"foot": ["foot"], "files": ["pcmanfm"], "software": ["gnome-software"]}
+URL = re.compile(r"^https?://[^\s]+$")
+ACC = os.environ.get("XSHELL_ACC", os.path.expanduser("~/.config/xshell/account.json"))
+NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,29}$")
+TERM_EXEC = {"foot", "xterm", "uxterm", "lxterm", "lxterminal", "xfce4-terminal", "gnome-terminal", "konsole", "kitty", "alacritty",
+             "urxvt", "rxvt", "st", "terminator", "tilix", "sakura", "qterminal", "mate-terminal", "x-terminal-emulator"}
+SKIP_DESK = {"calamares.desktop", "install-debian.desktop"}
+EDU_SKIP_DESK = {"org.gnome.Software.desktop", "org.kde.discover.desktop", "org.kde.discover.urlhandler.desktop", "org.gnome.Software.Editor.desktop"}
+EDU_PKGS = {"gcompris-qt": "GCompris: more than 100 learning games", "tuxpaint": "Tux Paint: drawing for kids",
+            "tuxmath": "Tux Math: arcade-style math", "tuxtype": "Tux Typing: learn to type", "supertux": "SuperTux: platform game"}
+EDU_MIN = 45
+EDUCFG = os.environ.get("XSHELL_EDUCFG", os.path.expanduser("~/.config/xshell/edu.json"))
+PREFS = os.environ.get("XSHELL_PREFS", os.path.expanduser("~/.config/xshell/prefs.json"))
+NOTES = os.environ.get("XSHELL_NOTES", os.path.expanduser("~/Documents/notes.txt"))
+TODOS = os.environ.get("XSHELL_TODOS", os.path.expanduser("~/.config/xshell/todos.json"))
+# Work Mode store catalog: category -> [(Debian package, what it is)]
+WORK_CATALOG = {
+    "Office": [("libreoffice-writer", "LibreOffice Writer: documents"), ("libreoffice-calc", "LibreOffice Calc: spreadsheets"),
+               ("libreoffice-impress", "LibreOffice Impress: presentations"), ("evince", "Evince: PDF and document viewer"),
+               ("gnumeric", "Gnumeric: fast spreadsheet")],
+    "Writing and notes": [("cherrytree", "CherryTree: notes in a tree"), ("zim", "Zim: desktop wiki and notebook"),
+                          ("ghostwriter", "Ghostwriter: Markdown editor"), ("focuswriter", "FocusWriter: distraction-free writing"),
+                          ("xournalpp", "Xournal++: handwritten notes and PDF markup")],
+    "Graphics": [("gimp", "GIMP: photo editing"), ("inkscape", "Inkscape: vector drawing"), ("krita", "Krita: digital painting")],
+    "Audio and video": [("vlc", "VLC: plays almost any media"), ("audacity", "Audacity: audio editor"),
+                        ("kdenlive", "Kdenlive: video editor"), ("obs-studio", "OBS Studio: screen recording and streaming")],
+    "Develop": [("geany", "Geany: lightweight code editor"), ("thonny", "Thonny: Python made easy"), ("git", "Git: version control")],
+    "Utilities": [("keepassxc", "KeePassXC: password manager"), ("file-roller", "File Roller: zip and archive manager"),
+                  ("transmission-gtk", "Transmission: downloads"), ("qalculate-gtk", "Qalculate!: advanced calculator"),
+                  ("simple-scan", "Simple Scan: scan documents"),
+                  ("wl-clipboard", "wl-clipboard: needed for Clipboard history"),
+                  ("gnome-software", "GNOME Software: app store (Debian apps and Flatpak)"),
+                  ("plasma-discover", "KDE Discover: app store (large download)")],
+}
+PICS = os.environ.get("XSHELL_PICS", os.path.expanduser("~/Pictures"))
+SITE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
+USAGE = os.environ.get("XSHELL_USAGE", os.path.expanduser("~/.config/xshell/usage.json"))
+PROTECT = (b"xshelld", b"xproxy", b"sway", b"xshell", b"calamares")
+TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+DESK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,100}\.desktop$")
+PLOG = os.environ.get("XSHELL_PROXYLOG", "/var/log/xfceproxy/proxy.log")
+APPLIM = os.environ.get("XSHELL_APPLIMITS", os.path.expanduser("~/.config/xshell/applimits.json"))
+APPUSE = os.environ.get("XSHELL_APPUSE", os.path.expanduser("~/.config/xshell/appusage.json"))
+NOTIFY = os.environ.get("XSHELL_NOTIFY", os.path.expanduser("~/.cache/xshell/notify.json"))
+REMIND = os.environ.get("XSHELL_REMIND", os.path.expanduser("~/.config/xshell/reminders.json"))
+FOCUS = os.environ.get("XSHELL_FOCUS", os.path.expanduser("~/.config/xshell/focus.json"))
+PINFILE = os.environ.get("XSHELL_LIMITPIN", os.path.expanduser("~/.config/xshell/limitpin.json"))
+_pinfail = {"n": 0, "until": 0.0}
+HIST = os.environ.get("XSHELL_HIST", os.path.expanduser("~/.config/xshell/usage-history.json"))
+EVENTS = os.environ.get("XSHELL_EVENTS", os.path.expanduser("~/.config/xshell/events.json"))
+SNIPS = os.environ.get("XSHELL_SNIPPETS", os.path.expanduser("~/.config/xshell/snippets.json"))
+CLIPF = os.environ.get("XSHELL_CLIP", os.path.expanduser("~/.cache/xshell/clipboard.json"))
+HABITS = os.environ.get("XSHELL_HABITS", os.path.expanduser("~/.config/xshell/habits.json"))
+FHIST = os.environ.get("XSHELL_FHIST", os.path.expanduser("~/.config/xshell/focus-history.json"))
+KB_FILE = os.environ.get("XSHELL_XKB", "/usr/share/X11/xkb/rules/base.lst")
+FINDROOT = os.environ.get("XSHELL_FINDROOT", os.path.expanduser("~"))
+BACKUPDIR = os.environ.get("XSHELL_BACKUPDIR", os.path.expanduser("~/Documents"))
+TRASH = os.environ.get("XSHELL_TRASH", os.path.expanduser("~/.local/share/Trash"))
+THUMBS = os.environ.get("XSHELL_THUMBS", os.path.expanduser("~/.cache/thumbnails"))
+_hist_buf, _hist_at, _clip_skip = {}, [0.0], [None]
+_nlock = threading.Lock()
+_didx = (0.0, {})
+_fail, _flock = {"n": 0, "until": 0.0}, threading.Lock()
+_prev, _cpu = {}, (0, 0)
+
+
+def load_acc():
+    try:
+        with open(ACC) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def hash_pw(pw, salt):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200000).hex()
+
+
+def check_pw(pw):
+    """Returns (ok, locked). Five wrong tries lock every password check for five minutes."""
+    a = load_acc()
+    with _flock:
+        if time.time() < _fail["until"]:
+            return False, True
+    ok = bool(a) and secrets.compare_digest(hash_pw(str(pw), a["salt"]), a["hash"])
+    with _flock:
+        if ok:
+            _fail["n"] = 0
+        else:
+            _fail["n"] += 1
+            if _fail["n"] >= 5:
+                _fail["n"], _fail["until"] = 0, time.time() + 300
+        locked = time.time() < _fail["until"]
+    if not ok:
+        time.sleep(1)
+    return ok, locked
+
+
+def local_ver():
+    try:
+        with open(os.path.join(WEB, "VERSION")) as f:
+            return int(f.read().strip())
+    except Exception:
+        return 0
+
+
+def fetch(url, cap):
+    with urllib.request.urlopen(url, timeout=20) as r:
+        return r.read(cap)
+
+
+def remote_ver():
+    try:
+        return int(fetch(VERFILE, 64).decode().strip())
+    except Exception:
+        return None
+
+
+def target(rel):
+    """Map a path inside includes.chroot to (destination, mode); None if it may not be updated."""
+    fixed = {"usr/local/bin/xshell-ui": 0o755, VER_DEST[1:]: 0o644,
+             "usr/local/bin/xshelld": 0o755, "usr/local/bin/xproxy": 0o755, "etc/xfceproxy/proxy.conf": 0o644,
+             "usr/share/xshell/policies/work.json": 0o644, "usr/share/xshell/policies/edu.json": 0o644,
+             "usr/local/bin/xshell-shot": 0o755, "usr/share/xshell/packages.txt": 0o644,
+             "usr/local/bin/xshell-winbar": 0o755, "usr/local/bin/xshell-start": 0o755,
+             "etc/polkit-1/rules.d/49-xshell-store.rules": 0o644, "usr/share/xshell/RELEASE": 0o644}
+    if rel in fixed:
+        return "/" + rel, fixed[rel]
+    parts = rel.split("/")
+    if rel.startswith("usr/share/xfceproxy/webapps/") and len(parts) >= 6 and all(SEG.match(x) and x not in (".", "..") for x in parts):
+        return "/" + rel, 0o644
+    return None
+
+
+def put(dest, data, mode):
+    if ROOT:
+        p = ROOT + dest
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(data)
+        os.chmod(p, mode)
+        return
+    with tempfile.NamedTemporaryFile(delete=False) as t:
+        t.write(data)
+    try:
+        subprocess.run(["sudo", "-n", "install", "-D", "-m", oct(mode)[2:], t.name, dest], check=True, capture_output=True)
+    finally:
+        os.unlink(t.name)
+
+
+def restart():
+    if not ROOT:
+        subprocess.run(["sudo", "-n", "systemctl", "restart", "xfceproxy"], capture_output=True)
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
+def do_update():
+    with LOCK:
+        rv = remote_ver()
+        if rv is None:
+            return {"ok": False, "msg": "Could not reach the update server. Is the repo public?"}
+        if rv <= local_ver():
+            return {"ok": True, "version": local_ver(), "msg": "Already up to date."}
+        files = {}
+        with tarfile.open(fileobj=io.BytesIO(fetch(TARBALL, 60 * 2**20)), mode="r:gz") as t:
+            for m in t.getmembers():
+                if not m.isfile() or m.size > 5 * 2**20:
+                    continue
+                path = m.name.partition("/")[2]
+                tg = target(path[len(INC):]) if path.startswith(INC) else None
+                if tg:
+                    files[tg[0]] = (t.extractfile(m).read(), tg[1])
+        if "/usr/local/bin/xshell-ui" not in files or VER_DEST not in files:
+            return {"ok": False, "msg": "Update package is incomplete."}
+        try:
+            for py in ("/usr/local/bin/xshelld", "/usr/local/bin/xproxy", "/usr/local/bin/xshell-ui", "/usr/local/bin/xshell-winbar"):
+                if py in files:
+                    compile(files[py][0].decode(), py, "exec")
+            new = int(files[VER_DEST][0].decode().strip())
+        except Exception:
+            return {"ok": False, "msg": "Update failed its safety checks. Nothing was changed."}
+        if new <= local_ver():
+            return {"ok": False, "msg": "Update package has an old version number."}
+        for dest, (data, mode) in files.items():
+            if dest != VER_DEST:
+                put(dest, data, mode)
+        pk = files.get("/usr/share/xshell/packages.txt")
+        if pk and not ROOT:   # updates may bring new packages (sound, screenshots, ...)
+            want = [x for x in pk[0].decode().split() if PKG.match(x)]
+            missing = [x for x in want if subprocess.run(["dpkg", "-s", x], capture_output=True).returncode != 0]
+            if missing:
+                subprocess.run(["sudo", "-n", "apt-get", "update"], capture_output=True, timeout=600)
+                subprocess.run(["sudo", "-n", "apt-get", "install", "-y", "--", *missing], capture_output=True, timeout=1800)
+                subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+                subprocess.run(["systemctl", "--user", "start", "pipewire", "pipewire-pulse", "wireplumber"], capture_output=True)
+        put(VER_DEST, files[VER_DEST][0], 0o644)
+        threading.Timer(1.0, restart).start()
+        return {"ok": True, "version": new, "msg": "Updated."}
+
+
+def shutdown():
+    """Normal shutdown: flush disks, then let systemd ask every app to close before powering off (not forced)."""
+    try:
+        subprocess.run(["sync"], timeout=5)
+    except Exception:
+        pass
+    subprocess.run(["sudo", "-n", "systemctl", "poweroff"], capture_output=True)
+
+
+def kill():
+    try:
+        subprocess.run(["sync"], timeout=2)
+    except Exception:
+        pass
+    subprocess.run(["sudo", "-n", "systemctl", "poweroff", "--force", "--force"], capture_output=True)
+    subprocess.run(["sudo", "-n", "sh", "-c", "echo o > /proc/sysrq-trigger"], capture_output=True)
+
+
+def apps(parent=False):
+    """Installed apps. In EDU Mode the apps a parent hid are left out (parent=True keeps them, marked hidden)."""
+    out, edu = {}, mode() == "edu"
+    hide = set(x for x in jload(EDUCFG, {}).get("hidden_apps", []) if isinstance(x, str)) if edu else set()
+    for f in glob.glob("/usr/share/applications/*.desktop") + glob.glob(os.path.expanduser("~/.local/share/applications/*.desktop")):
+        c = configparser.RawConfigParser(strict=False, interpolation=None)
+        try:
+            c.read(f, encoding="utf-8")
+            s = c["Desktop Entry"]
+            if s.get("Type") != "Application" or s.get("NoDisplay", "").lower() == "true" or s.get("Hidden", "").lower() == "true":
+                continue
+            cats = s.get("Categories", "")
+            exe = os.path.basename((s.get("Exec", "").split() or [""])[0])
+            if os.path.basename(f) in SKIP_DESK or (edu and os.path.basename(f) in EDU_SKIP_DESK) or (edu and (s.get("Terminal", "").lower() == "true" or exe in TERM_EXEC
+                                                             or "TerminalEmulator" in cats or "System" in cats or "Settings" in cats)):
+                continue
+            did = os.path.basename(f)
+            if did in hide and not parent:
+                continue
+            out[did] = {"id": did, "name": s.get("Name", did), "hidden": did in hide}
+        except Exception:
+            continue
+    return sorted(out.values(), key=lambda a: a["name"].lower())
+
+
+def save_acc(a):
+    os.makedirs(os.path.dirname(ACC), exist_ok=True)
+    with os.fdopen(os.open(ACC, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(a, f)
+
+
+def mode():
+    a = load_acc()
+    return a.get("mode", "work") if a else "work"
+
+
+def apply_mode(m):
+    """Switch Firefox policy, proxy allow-list and the terminal shortcut to match the mode."""
+    if os.environ.get("XSHELL_NO_APPLY") or m not in ("work", "edu"):
+        return
+    for cmd in (["sudo", "-n", "install", "-D", "-m", "644", f"/usr/share/xshell/policies/{m}.json", "/usr/lib/firefox-esr/distribution/policies.json"],
+                ["sudo", "-n", "sh", "-c", f"echo {m} > /etc/xfceproxy/mode"],
+                ["swaymsg", "unbindsym Mod4+Return" if m == "edu" else "bindsym Mod4+Return exec foot"]):
+        try:
+            subprocess.run(cmd, capture_output=True, timeout=20)
+        except Exception:
+            pass
+
+
+def winbar_running():
+    for pid in os.listdir("/proc"):
+        if pid.isdigit():
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    if b"xshell-winbar" in f.read():
+                        return True
+            except Exception:
+                continue
+    return False
+
+
+def winbar_loop():
+    """Keep the window-control bar (minimize / fullscreen / close, back to desktop) running."""
+    while True:
+        if not winbar_running():
+            try:
+                subprocess.Popen(["python3", "/usr/local/bin/xshell-winbar"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True, env={**os.environ, "GDK_BACKEND": "wayland"})
+            except OSError:
+                pass
+        time.sleep(10)
+
+
+def sway_tree():
+    try:
+        return json.loads(subprocess.run(["swaymsg", "-t", "get_tree"], capture_output=True, text=True, timeout=3).stdout)
+    except Exception:
+        return None
+
+
+def windows():
+    out = []
+
+    def walk(n):
+        wp = n.get("window_properties") or {}
+        if n.get("pid") and (n.get("app_id") or wp):
+            out.append({"pid": n["pid"], "app": n.get("app_id") or wp.get("class", ""), "name": n.get("name") or "", "focused": bool(n.get("focused"))})
+        for k in n.get("nodes", []) + n.get("floating_nodes", []):
+            walk(k)
+
+    walk(sway_tree() or {})
+    return out
+
+
+def is_shell(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return b"xshell" in f.read()
+    except Exception:
+        return False
+
+
+def usage():
+    try:
+        with open(USAGE) as f:
+            u = json.load(f)
+    except Exception:
+        u = {}
+    today = time.strftime("%Y-%m-%d")
+    return u if u.get("date") == today else {"date": today, "sec": 0}
+
+
+def save_usage(u):
+    os.makedirs(os.path.dirname(USAGE), exist_ok=True)
+    with open(USAGE, "w") as f:
+        json.dump(u, f)
+
+
+def kill_windows(ws):
+    for w in ws:
+        try:
+            os.kill(w["pid"], signal.SIGTERM)
+        except Exception:
+            pass
+
+
+def edu_loop():
+    """Background watcher (every 5 s). Idle unless there is something to enforce, to stay light on small machines.
+    EDU Mode: daily Firefox limit and bedtime. Both modes: per-app daily time limits."""
+    last = time.time()
+    while True:
+        time.sleep(5)
+        now = time.time()
+        m = mode()
+        lim, fblock = app_limits(m), focus_blocklist()
+        track = usage_tracking_on(m)
+        busy = m == "edu" or bool(lim) or bool(fblock)
+        if not busy and not track:
+            last = now
+            continue
+        if not busy and now - last < 15:        # only recording usage: look every 15 seconds to stay light
+            continue
+        dt, last = min(now - last, 30), now
+        wins = [w for w in windows() if not is_shell(w["pid"])]
+        if m == "edu":
+            cfg = jload(EDUCFG, {})
+            ff = [w for w in wins if w["app"].lower().startswith("firefox")]
+            closed, limit, u = not in_hours(cfg), edu_limit(cfg) * 60, usage()
+            if not closed and u["sec"] < limit and any(w["focused"] for w in ff):
+                u["sec"] += dt
+                save_usage(u)
+            if closed:
+                kill_windows(wins if hours_cfg(cfg)["apps"] else ff)
+            elif u["sec"] >= limit:
+                kill_windows(ff)
+                if ff and not u.get("told"):
+                    u["told"] = True
+                    save_usage(u)
+                    notify("Firefox time is up for today. Tap ⏱ More time on the desktop to ask for more.")
+        idx = desktop_index()
+        if lim:
+            au = app_usage()
+            hit = []
+            doomed, changed = enforce_app_limits(lim, wins, dt, idx, au, hit)
+            expired = au.setdefault("expired", [])
+            for did in hit:
+                if did not in expired:
+                    expired.append(did)
+                    changed = True
+                    notify(f"{(idx.get(did) or {}).get('name', did)}: time is up for today. Tap ⏱ More time on the desktop to ask for more.")
+            warnings = limit_warnings(lim, au, idx)
+            if changed or warnings:
+                jsave(APPUSE, au)
+            for w in warnings:
+                notify(w)
+            kill_windows(doomed)
+        if fblock:      # focus session: the chosen distracting apps are closed
+            cands = set().union(*[(idx.get(k) or {}).get("cands", {k[:-8].lower()}) for k in fblock])
+            kill_windows([w for w in wins if w["app"].lower() in cands])
+        if track:
+            foc = next((w for w in wins if w["focused"]), None)
+            if foc:
+                record_usage(foc["app"], dt)
+            flush_usage()
+
+
+def rss_mb(pid):
+    try:
+        with open(f"/proc/{pid}/statm") as f:
+            return round(int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**20, 1)
+    except Exception:
+        return 0.0
+
+
+def sys_stats():
+    global _cpu
+    with open("/proc/stat") as f:
+        v = list(map(int, f.readline().split()[1:]))
+    idle, tot = v[3] + v[4], sum(v)
+    pi, pt = _cpu
+    _cpu = (idle, tot)
+    cpu = 0.0 if not pt or tot == pt else round(100 * (1 - (idle - pi) / (tot - pt)), 1)
+    mi = {}
+    with open("/proc/meminfo") as f:
+        for ln in f:
+            k, _, rest = ln.partition(":")
+            mi[k] = int(rest.split()[0]) if rest.split() else 0
+    return cpu, (mi["MemTotal"] - mi["MemAvailable"]) // 1024, mi["MemTotal"] // 1024
+
+
+def proc_rows():
+    global _prev
+    now, hz, uid, cur, rows = time.time(), os.sysconf("SC_CLK_TCK"), os.getuid(), {}, []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+            with open(f"/proc/{pid}/stat") as f:
+                st = f.read()
+            fl = st[st.rindex(")") + 2:].split()
+            name = st[st.index("(") + 1:st.rindex(")")]
+            ticks = int(fl[11]) + int(fl[12])
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read()
+        except Exception:
+            continue
+        cur[pid] = (ticks, now)
+        pv = _prev.get(pid)
+        cpu = round(max(0.0, (ticks - pv[0]) / hz / max(now - pv[1], 0.001) * 100), 1) if pv else 0.0
+        rows.append({"pid": int(pid), "name": name, "cpu": cpu, "mem": rss_mb(pid), "locked": int(pid) <= 1 or any(x in cmd for x in PROTECT)})
+    _prev = cur
+    rows.sort(key=lambda r: (-r["cpu"], -r["mem"]))
+    return rows[:25]
+
+
+def tasks_info(edu):
+    cpu, used, total = sys_stats()
+    if edu:   # kids only see their open apps
+        rows = [{"pid": w["pid"], "name": w["app"] or w["name"], "cpu": 0, "mem": rss_mb(w["pid"]), "locked": False}
+                for w in windows() if not is_shell(w["pid"])]
+    else:
+        rows = proc_rows()
+    return {"cpu": cpu, "used": used, "total": total, "rows": rows, "edu": edu}
+
+
+def end_task(pid, edu):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read()
+        if pid <= 1 or os.stat(f"/proc/{pid}").st_uid != os.getuid() or any(x in cmd for x in PROTECT):
+            return False
+        if edu and pid not in {w["pid"] for w in windows()}:
+            return False
+        os.kill(pid, signal.SIGTERM)
+    except Exception:
+        return False
+
+    def hard():
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                if f.read() == cmd:
+                    os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+    threading.Timer(3.0, hard).start()
+    return True
+
+
+def jload(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def jsave(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(obj, f)
+
+
+def _clamp(v, lo, hi, default):
+    try:
+        return max(lo, min(hi, int(v)))
+    except (TypeError, ValueError):
+        return default
+
+
+def base_limit(cfg, weekend):
+    """Firefox minutes for a normal weekday or weekend day (falls back to the old single 'limit')."""
+    fb = _clamp(cfg.get("limit", EDU_MIN), 0, 300, EDU_MIN)
+    return _clamp(cfg.get("limit_weekend" if weekend else "limit_weekday", fb), 0, 300, fb)
+
+
+def bonus_today(cfg):
+    b = cfg.get("bonus") or {}
+    return _clamp(b.get("min", 0), 0, 240, 0) if b.get("date") == time.strftime("%Y-%m-%d") else 0
+
+
+def edu_limit(cfg=None):
+    """Today's total Firefox minutes: weekday/weekend base plus any extra time granted today."""
+    cfg = jload(EDUCFG, {}) if cfg is None else cfg
+    return base_limit(cfg, time.localtime().tm_wday >= 5) + bonus_today(cfg)
+
+
+def hours_cfg(cfg):
+    h = cfg.get("hours") or {}
+    return {"enabled": bool(h.get("enabled")), "apps": bool(h.get("apps")),
+            "start": h.get("start") if TIME.match(str(h.get("start", ""))) else "07:00",
+            "end": h.get("end") if TIME.match(str(h.get("end", ""))) else "20:00"}
+
+
+def in_hours(cfg, now=None):
+    """False during bedtime. Allowed hours may cross midnight (e.g. 14:00 to 02:00)."""
+    h = hours_cfg(cfg)
+    if not h["enabled"]:
+        return True
+    t = now or time.localtime()
+    n = t.tm_hour * 60 + t.tm_min
+    mins = lambda x: int(x[:2]) * 60 + int(x[3:])
+    s0, e0 = mins(h["start"]), mins(h["end"])
+    if s0 == e0:
+        return True
+    return s0 <= n < e0 if s0 < e0 else (n >= s0 or n < e0)
+
+
+def installs_allowed():
+    return jload(EDUCFG, {}).get("installs", True) is not False
+
+
+def desktop_index(force=False):
+    """{desktop id: {name, cands}} for every installed app. 'cands' are the window ids (sway app_id / X11 class)
+    the app's windows may use. Cached for a minute so the watch loop stays cheap."""
+    global _didx
+    if not force and time.time() - _didx[0] < 60:
+        return _didx[1]
+    out = {}
+    for f in glob.glob("/usr/share/applications/*.desktop") + glob.glob(os.path.expanduser("~/.local/share/applications/*.desktop")):
+        c = configparser.RawConfigParser(strict=False, interpolation=None)
+        try:
+            c.read(f, encoding="utf-8")
+            s = c["Desktop Entry"]
+            if s.get("Type") != "Application":
+                continue
+            did = os.path.basename(f)
+            exe = os.path.basename((s.get("Exec", "").split() or [""])[0]).lower()
+            out[did] = {"name": s.get("Name", did), "cands": {did[:-8].lower(), s.get("StartupWMClass", "").lower(), exe} - {""}}
+        except Exception:
+            continue
+    _didx = (time.time(), out)
+    return out
+
+
+def app_limits(m):
+    """Daily minutes per app for one mode ('work' or 'edu'): {desktop id: minutes}. 0 means blocked all day."""
+    lim = jload(APPLIM, {}).get(m)
+    return {k: _clamp(v, 0, 600, 0) for k, v in (lim.items() if isinstance(lim, dict) else []) if isinstance(k, str) and DESK.match(k)}
+
+
+def app_usage():
+    u, today = jload(APPUSE, {}), time.strftime("%Y-%m-%d")
+    return u if u.get("date") == today and isinstance(u.get("sec"), dict) else {"date": today, "sec": {}}
+
+
+def app_extra(u, did):
+    """Extra minutes granted today to one app's limit (with the Limit PIN)."""
+    ex = u.get("extra")
+    return _clamp(ex.get(did, 0), 0, 240, 0) if isinstance(ex, dict) else 0
+
+
+def app_time_up(m, did):
+    lim, u = app_limits(m), app_usage()
+    return did in lim and u["sec"].get(did, 0) >= (lim[did] + app_extra(u, did)) * 60
+
+
+def enforce_app_limits(lim, wins, dt, idx, u, hit=None):
+    """Add dt seconds to each limited app that has the focused window, and return the windows of
+    every app whose time is used up. Returns (windows to close, whether usage changed)."""
+    doomed, changed = [], False
+    for did, minutes in lim.items():
+        cands = (idx.get(did) or {}).get("cands", {did[:-8].lower()})
+        mine = [w for w in wins if w["app"].lower() in cands]
+        used, cap = u["sec"].get(did, 0), (minutes + app_extra(u, did)) * 60
+        if used < cap and any(w["focused"] for w in mine):
+            u["sec"][did] = used + dt
+            changed = True
+        if u["sec"].get(did, 0) >= cap:
+            doomed += mine
+            if mine and hit is not None:       # apps closed because their time ran out (for the "ask for more time" toast)
+                hit.append(did)
+    return doomed, changed
+
+
+def set_limit_pin(pin):
+    """The Limit PIN: exactly 6 digits, stored salted and hashed (never the PIN itself)."""
+    if not isinstance(pin, str) or not re.fullmatch(r"[0-9]{6}", pin):
+        return False
+    salt = secrets.token_hex(16)
+    jsave(PINFILE, {"salt": salt, "hash": hash_pw(pin, salt)})
+    with _flock:
+        _pinfail.update(n=0, until=0.0)
+    return True
+
+
+def pin_is_set():
+    d = jload(PINFILE, {})
+    return bool(d.get("salt") and d.get("hash"))
+
+
+def check_pin(pin):
+    """Returns (ok, locked). Five wrong PINs lock PIN checks for five minutes."""
+    d = jload(PINFILE, {})
+    with _flock:
+        if time.time() < _pinfail["until"]:
+            return False, True
+    ok = bool(d.get("salt") and d.get("hash")) and isinstance(pin, str) and re.fullmatch(r"[0-9]{6}", pin) is not None \
+        and secrets.compare_digest(hash_pw(pin, d["salt"]), d["hash"])
+    with _flock:
+        if ok:
+            _pinfail["n"] = 0
+        else:
+            _pinfail["n"] += 1
+            if _pinfail["n"] >= 5:
+                _pinfail["n"], _pinfail["until"] = 0, time.time() + 300
+        locked = time.time() < _pinfail["until"]
+    if not ok:
+        time.sleep(1)
+    return ok, locked
+
+
+def more_time_targets(m):
+    """Every limit the child could ask to extend right now, with minutes used and today's total allowance."""
+    out, idx, u = [], desktop_index(), app_usage()
+    if m == "edu":
+        cfg = jload(EDUCFG, {})
+        out.append({"id": "firefox", "name": "Web browsing (Firefox)", "limit": edu_limit(cfg), "used": int(usage()["sec"] // 60)})
+    for did, mins in sorted(app_limits(m).items()):
+        out.append({"id": did, "name": (idx.get(did) or {}).get("name", did), "limit": mins + app_extra(u, did), "used": int(u["sec"].get(did, 0) // 60)})
+    return out
+
+
+def grant_more_time(m, target, minutes):
+    """Add 5 to 120 minutes to one limit for today (at most 240 extra per limit per day)."""
+    n = _clamp(minutes, 5, 120, -1)
+    if n < 0 or not isinstance(target, str):
+        return False
+    if target == "firefox":
+        if m != "edu":
+            return False
+        cfg = jload(EDUCFG, {})
+        cfg["bonus"] = {"date": time.strftime("%Y-%m-%d"), "min": min(240, bonus_today(cfg) + n)}
+        jsave(EDUCFG, cfg)
+        u = usage()
+        u.pop("told", None)                  # so the "time is up" toast can come again
+        save_usage(u)
+    elif DESK.match(target) and target in app_limits(m):
+        u = app_usage()
+        ex = u.get("extra") if isinstance(u.get("extra"), dict) else {}
+        ex[target] = min(240, app_extra(u, target) + n)
+        u["extra"] = ex
+        for key in ("warned", "expired"):
+            if isinstance(u.get(key), list) and target in u[key]:
+                u[key].remove(target)
+        jsave(APPUSE, u)
+    else:
+        return False
+    name = next((t["name"] for t in more_time_targets(m) if t["id"] == target), target)
+    notify(f"⏱ Added {n} minutes to {name}.")
+    return True
+
+
+def applimit_action(m, action, value):
+    """Set / remove an app's daily limit for mode m. Returns False for anything invalid."""
+    d = jload(APPLIM, {})
+    cur = d.get(m) if isinstance(d.get(m), dict) else {}
+    if action == "pin":
+        return set_limit_pin(value)
+    if action == "set":
+        if not isinstance(value, dict) or not isinstance(value.get("id"), str) or not DESK.match(value["id"]) or value["id"] not in desktop_index():
+            return False
+        n = _clamp(value.get("min"), 0, 600, -1)
+        if n < 0:
+            return False
+        cur[value["id"]] = n
+    elif action == "remove":
+        if not isinstance(value, str):
+            return False
+        cur.pop(value, None)
+    elif action != "get":
+        return False
+    d[m] = cur
+    jsave(APPLIM, d)
+    return True
+
+
+def applimits_state(m):
+    idx, lim, used = desktop_index(), app_limits(m), app_usage()["sec"]
+    return {"mode": m, "pin_set": pin_is_set(), "usage": usage_report(), "tracking_pref": jload(PREFS, {}).get("usage_tracking") is True,
+            "limits": sorted(({"id": k, "name": (idx.get(k) or {}).get("name", k), "min": v, "used": int(used.get(k, 0) // 60)}
+                              for k, v in lim.items()), key=lambda x: x["name"].lower()),
+            "choices": [{"id": a["id"], "name": a["name"]} for a in apps(True) if a["id"] not in lim]}
+
+
+DEB_MAX = 2 * 2**30
+DEB_NAME = re.compile(r"^[a-z0-9][a-z0-9+.\-]*$")
+
+
+def deb_dirs():
+    """Folders searched for .deb files: Downloads, Desktop, Documents, the home folder and any USB drive or mounted disk."""
+    env = os.environ.get("XSHELL_DEBDIRS")
+    if env:
+        return env.split(os.pathsep)
+    out = [os.path.expanduser(p) for p in ("~/Downloads", "~/Desktop", "~/Documents", "~")]
+    for pat in ("/media/*", "/media/*/*", "/run/media/*/*", "/mnt/*"):
+        out += [p for p in sorted(glob.glob(pat)) if os.path.isdir(p)]
+    return out
+
+
+def list_debs(limit=100):
+    """.deb files found in those folders (regular files, not links), newest first."""
+    found, seen = [], set()
+    for folder in deb_dirs():
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(folder, n)
+            if not n.lower().endswith(".deb") or p in seen:
+                continue
+            try:
+                if os.path.islink(p) or not os.path.isfile(p):
+                    continue
+                st = os.stat(p)
+            except OSError:
+                continue
+            seen.add(p)
+            found.append((st.st_mtime, {"path": p, "name": n, "mb": round(st.st_size / 2**20, 1)}))
+    return [x for _, x in sorted(found, key=lambda t: -t[0])][:limit]
+
+
+def safe_deb(path):
+    """The real path of a file the user chose, if it is an ordinary file whose name ends in .deb
+    (not a folder, not a link). Returns None otherwise."""
+    if not isinstance(path, str) or not path.strip():
+        return None
+    p = os.path.expanduser(path.strip())
+    if not os.path.isabs(p) or not p.lower().endswith(".deb"):
+        return None
+    try:
+        if os.path.islink(p) or not os.path.isfile(p):
+            return None
+    except OSError:
+        return None
+    return os.path.realpath(p)
+
+
+def parse_control(text):
+    """Debian control text -> {field: value}. Continuation lines are joined onto their field."""
+    f, key = {}, None
+    for ln in text.splitlines():
+        if ln[:1] in (" ", "\t"):
+            if key:
+                f[key] += "\n" + ln.strip()
+        elif ":" in ln:
+            key, _, v = ln.partition(":")
+            key = key.strip()
+            f[key] = v.strip()
+    return f
+
+
+def read_control(path):
+    """Read a package's control file in pure Python, so a package is still understood when dpkg-deb cannot be used.
+    Supports control.tar as plain, gzip, xz, bzip2 or zstd (zstd needs the zstd program)."""
+    import bz2, gzip, lzma, tarfile
+    with open(path, "rb") as f:
+        if f.read(8) != b"!<arch>\n":
+            raise ValueError("not an ar archive")
+        while True:
+            hdr = f.read(60)
+            if len(hdr) < 60:
+                break
+            name, size = hdr[:16].decode("ascii", "replace").strip().rstrip("/"), int(hdr[48:58])
+            if name.startswith("control.tar"):
+                if size > 16 * 2**20:
+                    raise ValueError("control archive too large")
+                raw = f.read(size)
+                if name.endswith(".gz"):
+                    raw = gzip.decompress(raw)
+                elif name.endswith(".xz"):
+                    raw = lzma.decompress(raw)
+                elif name.endswith(".bz2"):
+                    raw = bz2.decompress(raw)
+                elif name.endswith(".zst"):
+                    raw = subprocess.run(["zstd", "-dc"], input=raw, capture_output=True, timeout=30, check=True).stdout
+                with tarfile.open(fileobj=io.BytesIO(raw)) as tf:
+                    for m in tf.getmembers():
+                        if m.name.lstrip("./") == "control" and m.isfile():
+                            return tf.extractfile(m).read().decode("utf-8", "replace")
+                raise ValueError("no control file inside")
+            f.seek(size + (size % 2), 1)
+    raise ValueError("no control archive")
+
+
+def dpkg_control(path):
+    """Package details from dpkg-deb. Text that is not UTF-8 is read leniently instead of failing."""
+    r = subprocess.run(["dpkg-deb", "-f", path], capture_output=True, timeout=60)
+    text = r.stdout.decode("utf-8", "replace")
+    if r.returncode != 0 or "Package:" not in text:
+        raise ValueError((r.stderr.decode("utf-8", "replace").strip() or "dpkg-deb could not read it")[:200])
+    return parse_control(text)
+
+
+def installed_version(pkg):
+    """The installed version of a package, or '' if it is not installed."""
+    try:
+        r = subprocess.run(["dpkg-query", "-W", "-f=${Status}|${Version}", pkg], capture_output=True, text=True, timeout=15)
+    except Exception:
+        return ""
+    st, _, ver = r.stdout.partition("|")
+    return ver.strip() if r.returncode == 0 and st.endswith("installed") else ""
+
+
+def deb_info(path):
+    """Everything the installer shows about a .deb, or the exact reason it cannot be installed."""
+    out = {"ok": False, "reason": "", "name": "", "package": "", "version": "", "arch": "", "desc": "", "depends": "", "native": "",
+           "arch_ok": False, "size_mb": 0.0, "installed": "", "action": ""}
+    p = safe_deb(path)
+    if not p:
+        out["reason"] = "Choose a file whose name ends in .deb (not a folder or a shortcut)."
+        return out
+    out["name"] = os.path.basename(p)
+    try:
+        size = os.path.getsize(p)
+        with open(p, "rb") as f:
+            head = f.read(512)
+    except OSError as e:
+        out["reason"] = f"The file could not be opened ({e.strerror or 'error'})."
+        return out
+    out["size_mb"] = round(size / 2**20, 1)
+    if size == 0:
+        out["reason"] = "The file is empty. The download probably failed. Download it again."
+        return out
+    if size > DEB_MAX:
+        out["reason"] = "The file is larger than 2 GB, which is too big to install here."
+        return out
+    if not head.startswith(b"!<arch>\n"):
+        web = head.lstrip().lower().startswith((b"<!doctype", b"<html"))
+        out["reason"] = ("This is a web page, not a package. Download the .deb again from the official site." if web
+                         else "This file is not a Debian package. It may be damaged or an incomplete download.")
+        return out
+    try:
+        fields = dpkg_control(p)
+    except Exception:
+        try:
+            fields = parse_control(read_control(p))
+        except Exception as e:
+            out["reason"] = f"The package details could not be read ({str(e)[:120]}). The file may be damaged."
+            return out
+    pkg = fields.get("Package", "")
+    if not DEB_NAME.match(pkg):
+        out["reason"] = "The package has no usable name."
+        return out
+    native = subprocess.run(["dpkg", "--print-architecture"], capture_output=True, text=True, timeout=10).stdout.strip()
+    foreign = subprocess.run(["dpkg", "--print-foreign-architectures"], capture_output=True, text=True, timeout=10).stdout.split()
+    arch = fields.get("Architecture", "")
+    out.update(package=pkg, version=fields.get("Version", ""), arch=arch, native=native, arch_ok=arch in ("all", native, *foreign),
+               desc=(fields.get("Description", "").split("\n")[0])[:200], depends=" ".join(fields.get("Depends", "").split())[:300])
+    out["installed"] = installed_version(pkg)
+    if out["installed"] and out["version"]:
+        same = subprocess.run(["dpkg", "--compare-versions", out["version"], "eq", out["installed"]], timeout=10).returncode == 0
+        newer = subprocess.run(["dpkg", "--compare-versions", out["version"], "gt", out["installed"]], timeout=10).returncode == 0
+        out["action"] = "reinstall" if same else ("upgrade" if newer else "downgrade")
+    else:
+        out["action"] = "install"
+    out["ok"] = True
+    if not out["arch_ok"]:
+        out["ok"], out["reason"] = False, f"This package is for {arch}, but this computer is {native}."
+    return out
+
+
+def apt_lists_present():
+    try:
+        return any("Packages" in n for n in os.listdir("/var/lib/apt/lists"))
+    except OSError:
+        return False
+
+
+def apt_problem(log):
+    """The most useful line from an apt/dpkg failure."""
+    lines = [ln.strip() for ln in log.splitlines() if ln.strip()]
+    for key in ("E:", "dependency problems", "depends on", "Depends:"):
+        for ln in lines:
+            if key in ln:
+                return ln[:200]
+    return lines[-1][:200] if lines else ""
+
+
+def install_deb(path, info, downgrade=False):
+    """Install a .deb with apt-get so its dependencies come from the repositories. If that fails, fall back to
+    dpkg and then let apt repair the dependencies. Returns (installed?, log tail)."""
+    env = ["sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive"]
+    log = ""
+    if not apt_lists_present():            # a fresh live system has no package lists, and dependencies cannot be found without them
+        r = subprocess.run(env + ["/usr/bin/apt-get", "update"], capture_output=True, text=True, timeout=900)
+        log += (r.stdout + r.stderr)[-300:]
+    cmd = env + ["/usr/bin/apt-get", "install", "-y", "-o", "APT::Sandbox::User=root", "-o", "Dpkg::Options::=--force-confold"]
+    cmd += (["--allow-downgrades"] if downgrade else []) + ["--", path]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    log += (r.stdout + r.stderr)[-600:]
+    if r.returncode != 0:
+        r2 = subprocess.run(env + ["/usr/bin/dpkg", "-i", path], capture_output=True, text=True, timeout=1800)
+        r3 = subprocess.run(env + ["/usr/bin/apt-get", "install", "-f", "-y"], capture_output=True, text=True, timeout=1800)
+        log += (r2.stdout + r2.stderr + r3.stdout + r3.stderr)[-600:]
+    desktop_index(True)
+    return info["package"] in installed_pkgs([info["package"]]), log[-900:]
+
+
+def installed_pkgs(names):
+    """Which of these Debian packages are installed right now."""
+    try:
+        r = subprocess.run(["dpkg-query", "-W", "-f=${Package} ${Status}\\n", *names], capture_output=True, text=True, timeout=20)
+    except Exception:
+        return set()
+    return {ln.split()[0] for ln in r.stdout.splitlines() if ln.endswith("install ok installed") and ln.split()}
+
+
+def catalog(edu, installed):
+    """Store catalog for the current mode, each app marked installed or not."""
+    if edu:
+        cats = {"Learning and creativity": list(EDU_PKGS.items())} if installs_allowed() else {}
+    else:
+        cats = WORK_CATALOG
+    return [{"name": c, "apps": [{"name": n, "desc": t, "installed": n in installed} for n, t in apps_]} for c, apps_ in cats.items()]
+
+
+def catalog_names():
+    return {n for apps_ in WORK_CATALOG.values() for n, _ in apps_}
+
+
+def clean_todos(items):
+    """Sanitise a to-do list from the UI: up to 200 items, text up to 200 characters."""
+    out = []
+    for x in items if isinstance(items, list) else []:
+        if isinstance(x, dict) and isinstance(x.get("text"), str) and x["text"].strip():
+            out.append({"text": x["text"].strip()[:200], "done": bool(x.get("done"))})
+    return out[:200]
+
+
+_CALC_FN = {"sqrt": math.sqrt, "sin": math.sin, "cos": math.cos, "tan": math.tan, "log": math.log, "log10": math.log10,
+            "abs": abs, "round": round, "floor": math.floor, "ceil": math.ceil, "min": min, "max": max}
+_CALC_NAME = {"pi": math.pi, "e": math.e}
+_CALC_BIN = {ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b, ast.Mult: lambda a, b: a * b, ast.Div: lambda a, b: a / b,
+             ast.FloorDiv: lambda a, b: a // b, ast.Mod: lambda a, b: a % b, ast.Pow: lambda a, b: a ** b}
+
+
+def safe_calc(expr):
+    """Evaluate a plain maths expression. Only numbers, + - * / // % **, brackets and a few functions are allowed,
+    so nothing typed here can run code. Returns the result as text, or None if it is not valid maths."""
+    expr = str(expr).strip().replace("^", "**").replace("×", "*").replace("÷", "/")
+    if not expr or len(expr) > 200:
+        return None
+
+    def ev(n):
+        if isinstance(n, ast.Expression):
+            return ev(n.body)
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
+            return float(n.value)           # floats only: a huge integer power cannot eat memory
+        if isinstance(n, ast.Name) and n.id in _CALC_NAME:
+            return _CALC_NAME[n.id]
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.UAdd, ast.USub)):
+            return ev(n.operand) * (1 if isinstance(n.op, ast.UAdd) else -1)
+        if isinstance(n, ast.BinOp) and type(n.op) in _CALC_BIN:
+            return _CALC_BIN[type(n.op)](ev(n.left), ev(n.right))
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in _CALC_FN and not n.keywords and len(n.args) <= 4:
+            args = [ev(a) for a in n.args]
+            if n.func.id == "round" and len(args) == 2:      # the digits argument must be a whole number
+                if args[1] != int(args[1]) or abs(args[1]) > 15:
+                    raise ValueError("digits")
+                args[1] = int(args[1])
+            return _CALC_FN[n.func.id](*args)
+        raise ValueError("not allowed")
+
+    try:
+        v = ev(ast.parse(expr, mode="eval"))
+        if isinstance(v, complex) or v != v or v in (float("inf"), float("-inf")):
+            return None
+        return "%.12g" % v
+    except (ValueError, TypeError, ZeroDivisionError, OverflowError, SyntaxError, RecursionError, MemoryError):
+        return None
+
+
+# ---------- notifications (toasts shown by the desktop and by the window bar) ----------
+def dnd_on():
+    """Do Not Disturb hides toasts in Work Mode. Kids Mode always shows them, so limit warnings are never missed."""
+    return mode() == "work" and jload(PREFS, {}).get("dnd") is True
+
+
+def notify(text):
+    quiet = dnd_on()
+    with _nlock:
+        d = jload(NOTIFY, {})
+        seq = _clamp(d.get("seq", 0), 0, 10**9, 0) + 1
+        item = {"id": seq, "text": str(text)[:200], "t": int(time.time())}
+        if quiet:
+            item["quiet"] = True
+        items = [i for i in (d.get("items") or []) if isinstance(i, dict)][-19:] + [item]
+        jsave(NOTIFY, {"seq": seq, "items": items})
+
+
+def notify_history(limit=20):
+    """The recent messages, newest first, including ones hidden by Do Not Disturb."""
+    items = [i for i in jload(NOTIFY, {}).get("items", []) if isinstance(i, dict) and isinstance(i.get("text"), str)]
+    return [{"id": i.get("id", 0), "text": i["text"], "time": time.strftime("%H:%M", time.localtime(i.get("t", 0))), "quiet": bool(i.get("quiet"))}
+            for i in reversed(items)][:limit]
+
+
+def clear_notifications():
+    jsave(NOTIFY, {"seq": _clamp(jload(NOTIFY, {}).get("seq", 0), 0, 10**9, 0), "items": []})
+
+
+def notifications_since(since):
+    """Messages newer than id `since`. since=None only reports the current position (so a fresh shell never replays old ones)."""
+    d = jload(NOTIFY, {})
+    seq = _clamp(d.get("seq", 0), 0, 10**9, 0)
+    if since is None:
+        return {"seq": seq, "items": []}
+    return {"seq": seq, "items": [i for i in (d.get("items") or []) if isinstance(i, dict) and i.get("id", 0) > _clamp(since, 0, 10**9, 0)]}
+
+
+# ---------- reminders ----------
+def clean_reminders(items):
+    out = []
+    for x in items if isinstance(items, list) else []:
+        if isinstance(x, dict) and isinstance(x.get("text"), str) and x["text"].strip() and isinstance(x.get("at"), (int, float)):
+            out.append({"id": _clamp(x.get("id"), 1, 10**9, 1), "text": x["text"].strip()[:200], "at": float(x["at"]), "done": bool(x.get("done"))})
+    return out[:100]
+
+
+def add_reminder(text, minutes=None, hhmm=None, now=None):
+    """Remind in N minutes (1 to 1440) or at HH:MM (today, or tomorrow if that time has passed). Returns the new id or None."""
+    text = text.strip()[:200] if isinstance(text, str) else ""
+    now = now or time.time()
+    if not text:
+        return None
+    if minutes is not None:
+        m = _clamp(minutes, 1, 1440, -1)
+        if m < 0:
+            return None
+        at = now + 60 * m
+    elif isinstance(hhmm, str) and TIME.match(hhmm):
+        t = time.localtime(now)
+        at = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, int(hhmm[:2]), int(hhmm[3:]), 0, 0, 0, -1))
+        if at <= now:
+            at += 86400
+    else:
+        return None
+    items = clean_reminders(jload(REMIND, {}).get("items"))
+    nid = max([i["id"] for i in items], default=0) + 1
+    items.append({"id": nid, "text": text, "at": at, "done": False})
+    jsave(REMIND, {"items": items[-100:]})
+    return nid
+
+
+def delete_reminder(rid):
+    items = clean_reminders(jload(REMIND, {}).get("items"))
+    jsave(REMIND, {"items": [i for i in items if i["id"] != _clamp(rid, 1, 10**9, -1)]})
+
+
+def due_reminders(now=None):
+    """Fire every reminder whose time has come (a toast each), keep them listed as done for a day, then drop them."""
+    now = now or time.time()
+    items, fired, changed = clean_reminders(jload(REMIND, {}).get("items")), [], False
+    for i in items:
+        if not i["done"] and i["at"] <= now:
+            i["done"], changed = True, True
+            fired.append(i["text"])
+    kept = [i for i in items if not (i["done"] and now - i["at"] > 86400)]
+    if changed or len(kept) != len(items):
+        jsave(REMIND, {"items": kept})
+    for t in fired:
+        notify("⏰ " + t)
+    return fired
+
+
+# ---------- focus timer (Pomodoro) ----------
+def focus_state():
+    d, today = jload(FOCUS, {}), time.strftime("%Y-%m-%d")
+    return {"phase": d.get("phase") if d.get("phase") in ("work", "break") else "idle", "ends": float(d.get("ends") or 0),
+            "work": _clamp(d.get("work", 25), 1, 120, 25), "brk": _clamp(d.get("brk", 5), 0, 60, 5),
+            "sessions": _clamp(d.get("sessions", 0), 0, 999, 0) if d.get("date") == today else 0, "date": today,
+            "block": [x for x in d.get("block", []) if isinstance(x, str) and DESK.match(x)][:50]}
+
+
+def focus_action(action, value, now=None):
+    st, now = focus_state(), now or time.time()
+    if action == "start":
+        v = value if isinstance(value, dict) else {}
+        st["work"], st["brk"] = _clamp(v.get("work", st["work"]), 1, 120, 25), _clamp(v.get("brk", st["brk"]), 0, 60, 5)
+        st["phase"], st["ends"] = "work", now + st["work"] * 60
+    elif action == "stop":
+        st["phase"], st["ends"] = "idle", 0
+    elif action == "block_add":
+        if not isinstance(value, str) or not DESK.match(value) or value not in desktop_index():
+            return False
+        if value not in st["block"]:
+            st["block"].append(value)
+    elif action == "block_remove":
+        st["block"] = [x for x in st["block"] if x != value]
+    elif action != "status":
+        return False
+    jsave(FOCUS, st)
+    return True
+
+
+def focus_tick(now=None):
+    """Move the timer on when a phase ends: work -> break (counting the session) -> idle, with a toast each time."""
+    st, now = focus_state(), now or time.time()
+    if st["phase"] == "idle" or now < st["ends"]:
+        return
+    finished_work = st["phase"] == "work"
+    if st["phase"] == "work":
+        st["sessions"] += 1
+        record_focus_session(st["work"], now)
+        if st["brk"] > 0:
+            st["phase"], st["ends"] = "break", now + st["brk"] * 60
+            notify(f"🍅 Focus session done! Take a {st['brk']} minute break.")
+        else:
+            st["phase"], st["ends"] = "idle", 0
+            notify("🍅 Focus session done!")
+    else:
+        st["phase"], st["ends"] = "idle", 0
+        notify("Break over. Ready for another session?")
+    jsave(FOCUS, st)
+    if finished_work and mode() == "edu":      # after the "session done" toast, so the two read in order
+        earn_reward()
+
+
+def focus_blocklist(now=None):
+    """Apps that are paused right now (only while a focus work session is running)."""
+    st = focus_state()
+    return st["block"] if st["phase"] == "work" and (now or time.time()) < st["ends"] else []
+
+
+def focus_view():
+    st, now = focus_state(), time.time()
+    idx = desktop_index()
+    cfg = jload(EDUCFG, {}) if mode() == "edu" else {}
+    rt = cfg.get("reward_today") if isinstance(cfg.get("reward_today"), dict) else {}
+    return {**st, "now": now, "left": max(0, int(st["ends"] - now)) if st["phase"] != "idle" else 0, "week": focus_week(),
+            "reward_min": _clamp(cfg.get("reward_min", 0), 0, 30, 0), "reward_today": _clamp(rt.get("min", 0), 0, 9999, 0) if rt.get("date") == _day() else 0,
+            "blocked": [{"id": k, "name": (idx.get(k) or {}).get("name", k)} for k in st["block"]],
+            "choices": [{"id": a["id"], "name": a["name"]} for a in apps(True) if a["id"] not in st["block"]]}
+
+
+def limit_warnings(lim, u, idx, warn_secs=300):
+    """One 'minutes left' message per app per day when it gets within 5 minutes of its limit."""
+    out, warned = [], u.setdefault("warned", [])
+    for did, minutes in lim.items():
+        cap = (minutes + app_extra(u, did)) * 60
+        left = cap - u["sec"].get(did, 0)
+        if cap > warn_secs and 0 < left <= warn_secs and did not in warned:
+            warned.append(did)
+            out.append(f"{(idx.get(did) or {}).get('name', did)}: about {math.ceil(left / 60)} minutes left today")
+    return out
+
+
+def ticker_loop():
+    """Reminders and the focus timer, checked every 5 seconds."""
+    while True:
+        time.sleep(5)
+        try:
+            due_reminders()
+            focus_tick()
+            due_events()
+            if mode() == "edu":
+                prune_temp_sites()
+        except Exception:
+            pass
+
+
+def img_dirs():
+    env = os.environ.get("XSHELL_IMGDIRS")
+    return env.split(os.pathsep) if env else [os.path.expanduser(p) for p in ("~/Pictures", "~/Downloads", "~/Desktop", "~")]
+
+
+def list_images(limit=40, max_mb=40):
+    """Pictures a user can pick as a wallpaper: regular image files (not links) directly inside Pictures,
+    Downloads, Desktop or the home folder, newest first."""
+    found, seen = [], set()
+    for folder in img_dirs():
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(folder, n)
+            if p in seen or not n.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")):
+                continue
+            try:
+                if os.path.islink(p) or not os.path.isfile(p):
+                    continue
+                st = os.stat(p)
+            except OSError:
+                continue
+            if 0 < st.st_size <= max_mb * 2**20:
+                seen.add(p)
+                found.append((st.st_mtime, {"path": p, "name": n, "mb": round(st.st_size / 2**20, 1)}))
+    return [x for _, x in sorted(found, key=lambda t: -t[0])][:limit]
+
+
+WALL_NAME = re.compile(r"^wallpaper-[0-9]{10,}\.(jpg|png)$")
+THEME_NAMES = ("classic", "light")
+
+
+SCALES = (1.0, 1.25, 1.5, 1.75, 2.0)
+
+
+def set_prefs(d):
+    """Save appearance choices: preset wallpaper (0 to 5), theme, and the custom wallpaper file. False if nothing valid was given."""
+    pr, changed = jload(PREFS, {}), False
+    w = d.get("wallpaper")
+    if isinstance(w, int) and not isinstance(w, bool) and 0 <= w <= 5:
+        pr["wallpaper"], changed = w, True
+    if d.get("theme") in THEME_NAMES:
+        pr["theme"], changed = d["theme"], True
+    sc = d.get("scale")
+    if isinstance(sc, (int, float)) and not isinstance(sc, bool) and float(sc) in SCALES:
+        pr["scale"], changed = float(sc), True
+    if isinstance(d.get("layout"), str) and re.fullmatch(r"[a-z0-9_]{2,10}", d["layout"]):
+        pr["layout"], changed = d["layout"], True
+    if isinstance(d.get("dnd"), bool):
+        pr["dnd"], changed = d["dnd"], True
+    if isinstance(d.get("usage_tracking"), bool):
+        pr["usage_tracking"], changed = d["usage_tracking"], True
+    if isinstance(d.get("wallpaper_custom"), bool):
+        pr["wallpaper_custom"], changed = d["wallpaper_custom"], True
+    if isinstance(d.get("wallpaper_file"), str) and WALL_NAME.match(d["wallpaper_file"]):
+        pr["wallpaper_file"], changed = d["wallpaper_file"], True
+    if changed:
+        jsave(PREFS, pr)
+    return changed
+
+
+# ---------- usage history (what the parent's report is built from) ----------
+def usage_tracking_on(m=None):
+    """Kids Mode always records app usage for the parent's report. Work Mode only if the user switched it on."""
+    return (m or mode()) == "edu" or jload(PREFS, {}).get("usage_tracking") is True
+
+
+def record_usage(app, seconds):
+    """Count focused time for one app. Kept in memory and written once a minute (see flush_usage)."""
+    if isinstance(app, str) and app and seconds > 0:
+        k = app.lower()[:80]
+        _hist_buf[k] = _hist_buf.get(k, 0.0) + float(seconds)
+
+
+def flush_usage(force=False, now=None):
+    now = now or time.time()
+    if not _hist_buf or (not force and now - _hist_at[0] < 60):
+        return
+    h = jload(HIST, {})
+    days = h.get("days") if isinstance(h.get("days"), dict) else {}
+    day = days.setdefault(time.strftime("%Y-%m-%d", time.localtime(now)), {})
+    for k, v in _hist_buf.items():
+        day[k] = round(day.get(k, 0) + v, 1)
+    _hist_buf.clear()
+    for old in sorted(days)[:-30]:           # keep 30 days
+        days.pop(old)
+    jsave(HIST, {"days": days})
+    _hist_at[0] = now
+
+
+def usage_report(days=7, now=None):
+    """Minutes per day and the top apps for each of the last `days` days."""
+    flush_usage(force=True, now=now)
+    names = {}
+    for v in desktop_index().values():
+        for c in v["cands"]:
+            names.setdefault(c, v["name"])
+    hist = jload(HIST, {}).get("days")
+    hist = hist if isinstance(hist, dict) else {}
+    base, out = now or time.time(), []
+    for i in range(days - 1, -1, -1):
+        t = base - i * 86400
+        merged = {}
+        for app, sec in (hist.get(time.strftime("%Y-%m-%d", time.localtime(t))) or {}).items():
+            if isinstance(sec, (int, float)):
+                merged[names.get(app, app)] = merged.get(names.get(app, app), 0) + sec
+        top = [{"name": n, "min": int(s // 60)} for n, s in sorted(merged.items(), key=lambda kv: -kv[1]) if s >= 60][:5]
+        out.append({"date": time.strftime("%Y-%m-%d", time.localtime(t)), "label": time.strftime("%a %d %b", time.localtime(t)),
+                    "total_min": int(sum(merged.values()) // 60), "top": top})
+    return {"days": out, "tracking": usage_tracking_on()}
+
+
+# ---------- calendar ----------
+def clean_events(items):
+    out = []
+    for x in items if isinstance(items, list) else []:
+        if isinstance(x, dict) and isinstance(x.get("title"), str) and x["title"].strip() and isinstance(x.get("at"), (int, float)):
+            out.append({"id": _clamp(x.get("id"), 1, 10**9, 1), "title": x["title"].strip()[:120], "at": float(x["at"]),
+                        "remind": _clamp(x.get("remind", 0), 0, 1440, 0), "told_pre": bool(x.get("told_pre")), "told_at": bool(x.get("told_at"))})
+    return out[:300]
+
+
+def add_event(title, date, hhmm, remind=15):
+    """Add an event on a date (YYYY-MM-DD) at a time (HH:MM), with a reminder N minutes before (0 = none). Returns the id or None."""
+    title = title.strip()[:120] if isinstance(title, str) else ""
+    if not title or not isinstance(date, str) or not isinstance(hhmm, str) or not TIME.match(hhmm):
+        return None
+    try:
+        t = time.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        return None
+    at = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, int(hhmm[:2]), int(hhmm[3:]), 0, 0, 0, -1))
+    items = clean_events(jload(EVENTS, {}).get("items"))
+    nid = max([i["id"] for i in items], default=0) + 1
+    items.append({"id": nid, "title": title, "at": at, "remind": _clamp(remind, 0, 1440, 15), "told_pre": False, "told_at": False})
+    jsave(EVENTS, {"items": items[-300:]})
+    return nid
+
+
+def delete_event(eid):
+    items = clean_events(jload(EVENTS, {}).get("items"))
+    jsave(EVENTS, {"items": [i for i in items if i["id"] != _clamp(eid, 1, 10**9, -1)]})
+
+
+def list_events(days=30, now=None):
+    """Events from the start of today to `days` ahead, soonest first."""
+    now = now or time.time()
+    lt = time.localtime(now)
+    start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    items = [i for i in clean_events(jload(EVENTS, {}).get("items")) if start <= i["at"] <= now + days * 86400]
+    return sorted(items, key=lambda i: i["at"])
+
+
+def due_events(now=None):
+    """A toast N minutes before an event and another when it starts; events older than a week are dropped."""
+    now = now or time.time()
+    items, fired, changed = clean_events(jload(EVENTS, {}).get("items")), [], False
+    for i in items:
+        hhmm = time.strftime("%H:%M", time.localtime(i["at"]))
+        if not i["told_pre"] and i["remind"] > 0 and i["at"] - i["remind"] * 60 <= now:
+            i["told_pre"], changed = True, True
+            if now < i["at"]:
+                fired.append(f"📅 {i['title']} at {hhmm} (in {max(1, int((i['at'] - now) // 60))} min)")
+        if not i["told_at"] and i["at"] <= now:
+            i["told_at"], i["told_pre"], changed = True, True, True
+            if now < i["at"] + 3600:
+                fired.append(f"📅 Now: {i['title']}")
+    kept = [i for i in items if now - i["at"] < 7 * 86400]
+    if changed or len(kept) != len(items):
+        jsave(EVENTS, {"items": kept})
+    for t in fired:
+        notify(t)
+    return fired
+
+
+# ---------- clipboard history and snippets ----------
+CLIP_MAX = 30
+
+
+def clip_add(text):
+    """Remember copied text (newest first, no duplicates, up to 30 entries, nothing over 2000 characters)."""
+    if not isinstance(text, str):
+        return False
+    t = text.rstrip("\n")
+    if not t.strip() or len(t) > 2000:
+        return False
+    items = [x for x in jload(CLIPF, {}).get("items", []) if isinstance(x, str) and x != t]
+    jsave(CLIPF, {"items": ([t] + items)[:CLIP_MAX]})
+    try:
+        os.chmod(CLIPF, 0o600)
+    except OSError:
+        pass
+    return True
+
+
+def clip_items():
+    return [x for x in jload(CLIPF, {}).get("items", []) if isinstance(x, str)][:CLIP_MAX]
+
+
+def clip_poll_once(last):
+    """Look at the Wayland clipboard once. Anything a password manager marks as secret is never recorded."""
+    r = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=5)
+    types = r.stdout.split() if r.returncode == 0 else []
+    if not any(t.startswith("text/") or t in ("UTF8_STRING", "STRING", "TEXT") for t in types) or any("passwordManagerHint" in t for t in types):
+        return last
+    r = subprocess.run(["wl-paste", "--no-newline", "--type", "text"], capture_output=True, timeout=5)
+    text = r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+    if text is None or text == last:
+        return last
+    if text != _clip_skip[0]:
+        clip_add(text)
+    return text
+
+
+def clip_copy(text, remember=True):
+    """Put text on the clipboard. remember=False keeps it out of the history (used for generated passwords)."""
+    if not isinstance(text, str) or not text or len(text) > 2000:
+        return False
+    if not remember:
+        _clip_skip[0] = text
+    try:
+        return subprocess.run(["wl-copy"], input=text.encode(), capture_output=True, timeout=5).returncode == 0
+    except Exception:
+        return False
+
+
+def clip_loop():
+    last = None
+    while True:
+        time.sleep(3)
+        if mode() == "edu":
+            continue
+        try:
+            last = clip_poll_once(last)
+        except FileNotFoundError:
+            time.sleep(60)          # wl-clipboard is not installed
+        except Exception:
+            pass
+
+
+def clean_snippets(items):
+    out = []
+    for x in items if isinstance(items, list) else []:
+        if isinstance(x, dict) and isinstance(x.get("text"), str) and x["text"].strip():
+            title = x.get("title") if isinstance(x.get("title"), str) else ""
+            out.append({"title": (title.strip() or x["text"].strip())[:60], "text": x["text"][:2000]})
+    return out[:50]
+
+
+# ---------- unit converter and password generator ----------
+_LEN = {"mm": .001, "cm": .01, "m": 1, "km": 1000, "in": .0254, "ft": .3048, "yd": .9144, "mi": 1609.344, "nmi": 1852}
+_MASS = {"mg": .001, "g": 1, "kg": 1000, "oz": 28.349523125, "lb": 453.59237, "st": 6350.29318, "t": 1e6}
+_VOL = {"ml": .001, "l": 1, "tsp": .00492892159375, "tbsp": .01478676478125, "floz": .0295735295625, "cup": .2365882365, "pt": .473176473,
+        "qt": .946352946, "gal": 3.785411784}
+_TIME = {"s": 1, "min": 60, "h": 3600, "d": 86400, "wk": 604800}
+_DATA = {"bit": .125, "byte": 1, "kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12, "kib": 1024, "mib": 1024**2, "gib": 1024**3}
+_SPEED = {"m/s": 1, "km/h": 1 / 3.6, "mph": .44704, "kn": .5144444444}
+_AREA = {"m2": 1, "km2": 1e6, "ft2": .09290304, "ha": 1e4, "acre": 4046.8564224}
+_UNITS = {}
+for _cat, _tbl in (("length", _LEN), ("mass", _MASS), ("volume", _VOL), ("time", _TIME), ("data", _DATA), ("speed", _SPEED), ("area", _AREA)):
+    for _u, _f in _tbl.items():
+        _UNITS[_u] = (_cat, _f)
+for _u in ("c", "f", "k"):
+    _UNITS[_u] = ("temp", None)
+_ALIAS = {"millimeter": "mm", "millimeters": "mm", "centimeter": "cm", "centimeters": "cm", "meter": "m", "meters": "m", "metre": "m", "metres": "m",
+          "kilometer": "km", "kilometers": "km", "kilometre": "km", "kilometres": "km", "inch": "in", "inches": "in", "foot": "ft", "feet": "ft",
+          "yard": "yd", "yards": "yd", "mile": "mi", "miles": "mi", "gram": "g", "grams": "g", "kilogram": "kg", "kilograms": "kg", "kilo": "kg",
+          "kilos": "kg", "ounce": "oz", "ounces": "oz", "pound": "lb", "pounds": "lb", "lbs": "lb", "stone": "st", "tonne": "t", "tonnes": "t",
+          "milliliter": "ml", "milliliters": "ml", "millilitre": "ml", "millilitres": "ml", "liter": "l", "liters": "l", "litre": "l", "litres": "l",
+          "teaspoon": "tsp", "teaspoons": "tsp", "tablespoon": "tbsp", "tablespoons": "tbsp", "cups": "cup", "pint": "pt", "pints": "pt",
+          "quart": "qt", "quarts": "qt", "gallon": "gal", "gallons": "gal", "second": "s", "seconds": "s", "sec": "s", "secs": "s", "minute": "min",
+          "minutes": "min", "mins": "min", "hour": "h", "hours": "h", "hr": "h", "hrs": "h", "day": "d", "days": "d", "week": "wk", "weeks": "wk",
+          "bytes": "byte", "bits": "bit", "kmh": "km/h", "kph": "km/h", "knot": "kn", "knots": "kn", "sqm": "m2", "acres": "acre", "hectare": "ha",
+          "hectares": "ha", "celsius": "c", "°c": "c", "fahrenheit": "f", "°f": "f", "kelvin": "k", "fl": "floz"}
+_CONV = re.compile(r"^\s*([-+]?(?:\d+\.?\d*|\.\d+))\s*([a-z°/²0-9]+)\s+(?:in|to|as|into)\s+([a-z°/²0-9]+)\s*$", re.I)
+
+
+def convert_units(q):
+    """'10 km in miles' -> '6.21371 mi'. Returns None unless both units are known and of the same kind."""
+    m = _CONV.match(q if isinstance(q, str) else "")
+    if not m:
+        return None
+    v, a, b = float(m.group(1)), m.group(2).lower().replace("²", "2"), m.group(3).lower().replace("²", "2")
+    a, b = _ALIAS.get(a, a), _ALIAS.get(b, b)
+    if a not in _UNITS or b not in _UNITS or _UNITS[a][0] != _UNITS[b][0]:
+        return None
+    if _UNITS[a][0] == "temp":
+        c = v if a == "c" else (v - 32) * 5 / 9 if a == "f" else v - 273.15
+        out = c if b == "c" else c * 9 / 5 + 32 if b == "f" else c + 273.15
+        sym = {"c": "°C", "f": "°F", "k": "K"}[b]
+    else:
+        out, sym = v * _UNITS[a][1] / _UNITS[b][1], b
+    if out != out or abs(out) == float("inf"):
+        return None
+    return f"{'%.6g' % out} {sym}"
+
+
+def gen_password(n=16):
+    """A random password with at least one lower-case letter, capital, digit and symbol."""
+    import string
+    n = _clamp(n, 8, 64, 16)
+    sets = [string.ascii_lowercase, string.ascii_uppercase, string.digits, "!@#$%^&*-_=+"]
+    chars = [secrets.choice(s) for s in sets] + [secrets.choice("".join(sets)) for _ in range(n - 4)]
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
+
+# ---------- habit tracker ----------
+def _day(t=None):
+    return time.strftime("%Y-%m-%d", time.localtime(t or time.time()))
+
+
+def _valid_day(s):
+    try:
+        datetime.date.fromisoformat(s)
+        return isinstance(s, str) and len(s) == 10
+    except (ValueError, TypeError):
+        return False
+
+
+def clean_habits(items):
+    out = []
+    for x in items if isinstance(items, list) else []:
+        if isinstance(x, dict) and isinstance(x.get("name"), str) and x["name"].strip():
+            done = sorted({s for s in (x.get("done") or []) if isinstance(s, str) and _valid_day(s)})[-400:]
+            out.append({"id": _clamp(x.get("id"), 1, 10**9, 1), "name": x["name"].strip()[:60], "done": done})
+    return out[:30]
+
+
+def add_habit(name):
+    name = name.strip()[:60] if isinstance(name, str) else ""
+    items = clean_habits(jload(HABITS, {}).get("items"))
+    if not name or len(items) >= 30:
+        return None
+    nid = max([h["id"] for h in items], default=0) + 1
+    items.append({"id": nid, "name": name, "done": []})
+    jsave(HABITS, {"items": items})
+    return nid
+
+
+def delete_habit(hid):
+    jsave(HABITS, {"items": [h for h in clean_habits(jload(HABITS, {}).get("items")) if h["id"] != _clamp(hid, 1, 10**9, -1)]})
+
+
+def toggle_habit(hid, day=None, now=None):
+    """Tick or untick a habit for today (or yesterday, so a forgotten tick can be fixed, but history cannot be rewritten further back)."""
+    now = now or time.time()
+    day = day or _day(now)
+    if day not in (_day(now), _day(now - 86400)):
+        return None
+    items, state = clean_habits(jload(HABITS, {}).get("items")), None
+    for h in items:
+        if h["id"] == _clamp(hid, 1, 10**9, -1):
+            if day in h["done"]:
+                h["done"].remove(day)
+                state = False
+            else:
+                h["done"] = sorted(h["done"] + [day])
+                state = True
+    if state is not None:
+        jsave(HABITS, {"items": items})
+    return state
+
+
+def habit_streaks(done, today):
+    """(current, best) streak of consecutive days. The current one stays alive until the end of today."""
+    ds = {datetime.date.fromisoformat(s) for s in done}
+    t = datetime.date.fromisoformat(today)
+    d = t if t in ds else t - datetime.timedelta(days=1)
+    cur = 0
+    while d in ds:
+        cur += 1
+        d -= datetime.timedelta(days=1)
+    best = run_len = 0
+    prev = None
+    for x in sorted(ds):
+        run_len = run_len + 1 if prev and (x - prev).days == 1 else 1
+        best, prev = max(best, run_len), x
+    return cur, best
+
+
+def habits_view(now=None):
+    now = now or time.time()
+    today = _day(now)
+    out = []
+    for h in clean_habits(jload(HABITS, {}).get("items")):
+        cur, best = habit_streaks(h["done"], today)
+        out.append({"id": h["id"], "name": h["name"], "done_today": today in h["done"], "streak": cur, "best": best, "total": len(h["done"]),
+                    "week": [_day(now - i * 86400) in h["done"] for i in range(6, -1, -1)]})
+    return out
+
+
+# ---------- focus history and earning time ----------
+def record_focus_session(minutes, now=None):
+    h = jload(FHIST, {})
+    days = h.get("days") if isinstance(h.get("days"), dict) else {}
+    d = days.setdefault(_day(now), {"sessions": 0, "min": 0})
+    d["sessions"], d["min"] = d.get("sessions", 0) + 1, d.get("min", 0) + _clamp(minutes, 0, 120, 0)
+    for old in sorted(days)[:-60]:
+        days.pop(old)
+    jsave(FHIST, {"days": days})
+
+
+def focus_week(now=None):
+    now = now or time.time()
+    days = jload(FHIST, {}).get("days")
+    days = days if isinstance(days, dict) else {}
+    out = []
+    for i in range(6, -1, -1):
+        t = now - i * 86400
+        v = days.get(_day(t)) or {}
+        out.append({"date": _day(t), "label": time.strftime("%a", time.localtime(t)), "sessions": _clamp(v.get("sessions", 0), 0, 999, 0),
+                    "min": _clamp(v.get("min", 0), 0, 9999, 0)})
+    return out
+
+
+REWARD_DAILY_CAP = 60
+
+
+def earn_reward():
+    """Kids Mode: a finished focus session earns the parent-set number of extra Firefox minutes (at most 60 a day)."""
+    cfg = jload(EDUCFG, {})
+    per = _clamp(cfg.get("reward_min", 0), 0, 30, 0)
+    today = time.strftime("%Y-%m-%d")
+    r = cfg.get("reward_today") if isinstance(cfg.get("reward_today"), dict) else {}
+    got = _clamp(r.get("min", 0), 0, 9999, 0) if r.get("date") == today else 0
+    n = min(per, REWARD_DAILY_CAP - got)
+    if n <= 0:
+        return 0
+    cfg["bonus"] = {"date": today, "min": min(240, bonus_today(cfg) + n)}
+    cfg["reward_today"] = {"date": today, "min": got + n}
+    jsave(EDUCFG, cfg)
+    u = usage()
+    u.pop("told", None)
+    save_usage(u)
+    notify(f"🍅 +{n} minutes of Firefox time earned!")
+    return n
+
+
+# ---------- Spotlight answers: dates and world time ----------
+CITY_TZ = {"london": "Europe/London", "paris": "Europe/Paris", "berlin": "Europe/Berlin", "madrid": "Europe/Madrid", "rome": "Europe/Rome",
+           "amsterdam": "Europe/Amsterdam", "dublin": "Europe/Dublin", "lisbon": "Europe/Lisbon", "vienna": "Europe/Vienna", "zurich": "Europe/Zurich",
+           "stockholm": "Europe/Stockholm", "oslo": "Europe/Oslo", "copenhagen": "Europe/Copenhagen", "helsinki": "Europe/Helsinki",
+           "warsaw": "Europe/Warsaw", "prague": "Europe/Prague", "athens": "Europe/Athens", "istanbul": "Europe/Istanbul", "moscow": "Europe/Moscow",
+           "dubai": "Asia/Dubai", "mumbai": "Asia/Kolkata", "delhi": "Asia/Kolkata", "kolkata": "Asia/Kolkata", "bangalore": "Asia/Kolkata",
+           "bengaluru": "Asia/Kolkata", "karachi": "Asia/Karachi", "dhaka": "Asia/Dhaka", "bangkok": "Asia/Bangkok", "singapore": "Asia/Singapore",
+           "hong kong": "Asia/Hong_Kong", "shanghai": "Asia/Shanghai", "beijing": "Asia/Shanghai", "tokyo": "Asia/Tokyo", "seoul": "Asia/Seoul",
+           "sydney": "Australia/Sydney", "melbourne": "Australia/Melbourne", "perth": "Australia/Perth", "brisbane": "Australia/Brisbane",
+           "auckland": "Pacific/Auckland", "new york": "America/New_York", "nyc": "America/New_York", "boston": "America/New_York",
+           "washington": "America/New_York", "chicago": "America/Chicago", "denver": "America/Denver", "phoenix": "America/Phoenix",
+           "los angeles": "America/Los_Angeles", "san francisco": "America/Los_Angeles", "seattle": "America/Los_Angeles",
+           "vancouver": "America/Vancouver", "toronto": "America/Toronto", "mexico city": "America/Mexico_City", "sao paulo": "America/Sao_Paulo",
+           "buenos aires": "America/Argentina/Buenos_Aires", "lima": "America/Lima", "bogota": "America/Bogota", "cairo": "Africa/Cairo",
+           "lagos": "Africa/Lagos", "nairobi": "Africa/Nairobi", "johannesburg": "Africa/Johannesburg", "cape town": "Africa/Johannesburg",
+           "honolulu": "Pacific/Honolulu", "anchorage": "America/Anchorage", "utc": "UTC"}
+_ISO = r"(\d{4}-\d{2}-\d{2})"
+
+
+def _fmt_date(d):
+    return d.strftime("%a %d %b %Y")
+
+
+def info_answer(q, today=None, utc=None):
+    """'days until 2026-12-25', '10 days from now', 'weekday of 2030-01-01', 'time in tokyo'. None if it is not one of these."""
+    import zoneinfo
+    q = " ".join(q.lower().split()) if isinstance(q, str) else ""
+    today = today or datetime.date.today()
+    try:
+        m = re.fullmatch(r"days (?:until|to) " + _ISO, q)
+        if m:
+            n = (datetime.date.fromisoformat(m.group(1)) - today).days
+            when = _fmt_date(datetime.date.fromisoformat(m.group(1)))
+            return "Today!" if n == 0 else f"{n} day{'s' if n != 1 else ''} (until {when})" if n > 0 else f"{-n} day{'s' if n != -1 else ''} ago ({when})"
+        m = re.fullmatch(r"days since " + _ISO, q)
+        if m:
+            n = (today - datetime.date.fromisoformat(m.group(1))).days
+            return f"{n} day{'s' if n != 1 else ''} ({_fmt_date(datetime.date.fromisoformat(m.group(1)))} to today)" if n >= 0 else None
+        m = re.fullmatch(r"(?:in )?(\d{1,5}) (day|days|week|weeks)(?: from now)?", q)
+        if m and (q.startswith("in ") or q.endswith("from now")):
+            return _fmt_date(today + datetime.timedelta(days=int(m.group(1)) * (7 if m.group(2).startswith("week") else 1)))
+        m = re.fullmatch(r"(\d{1,5}) (day|days|week|weeks) ago", q)
+        if m:
+            return _fmt_date(today - datetime.timedelta(days=int(m.group(1)) * (7 if m.group(2).startswith("week") else 1)))
+        m = re.fullmatch(r"(?:weekday of|what day is) " + _ISO, q)
+        if m:
+            return datetime.date.fromisoformat(m.group(1)).strftime("%A %d %B %Y")
+        m = re.fullmatch(r"time (?:in|at) ([a-z][a-z .'/_-]{1,40})", q)
+        if m:
+            place = m.group(1).strip()
+            name = CITY_TZ.get(place) or "/".join(p.title() for p in place.replace(" ", "_").split("/"))
+            now = (utc or datetime.datetime.now(datetime.timezone.utc)).astimezone(zoneinfo.ZoneInfo(name))
+            off = int(now.utcoffset().total_seconds() // 60)
+            tz = f"UTC{'+' if off >= 0 else '-'}{abs(off) // 60}" + (f":{abs(off) % 60:02d}" if off % 60 else "")
+            return f"{place.title()}: {now.strftime('%a %H:%M')} ({tz})"
+    except (ValueError, OverflowError, zoneinfo.ZoneInfoNotFoundError, KeyError, OSError):
+        return None
+    return None
+
+
+# ---------- Spotlight find: your own data and files ----------
+def find_files(words, limit=5, root=None, max_entries=20000, depth=4):
+    root = root or FINDROOT
+    found, seen = [], 0
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = [x for x in dirs if not x.startswith(".") and x not in ("node_modules", "__pycache__", "snap")]
+        if dirpath[len(root):].count(os.sep) >= depth:
+            dirs[:] = []
+        for n in files:
+            seen += 1
+            if seen > max_entries:
+                dirs[:] = []
+                break
+            if not n.startswith(".") and all(w in n.lower() for w in words):
+                p = os.path.join(dirpath, n)
+                try:
+                    if not os.path.islink(p):
+                        found.append((os.stat(p).st_mtime, p))
+                except OSError:
+                    pass
+    return [{"kind": "File", "text": os.path.basename(p), "path": p, "where": os.path.relpath(os.path.dirname(p), root)}
+            for _, p in sorted(found, reverse=True)[:limit]]
+
+
+def find_everything(q, edu=False, limit=8):
+    """Search To-Dos, reminders, events, snippets, habits and notes for the words typed (and file names in Work Mode)."""
+    words = q.lower().split() if isinstance(q, str) else []
+    if not words or sum(len(w) for w in words) < 2:
+        return []
+    hit = lambda s: all(w in s.lower() for w in words)
+    out = [{"kind": "To-Do", "text": t["text"], "panel": "todo"} for t in clean_todos(jload(TODOS, {}).get("items")) if hit(t["text"])]
+    out += [{"kind": "Reminder", "text": r["text"], "panel": "remind"} for r in clean_reminders(jload(REMIND, {}).get("items")) if not r["done"] and hit(r["text"])]
+    out += [{"kind": "Event", "text": e["title"], "panel": "calendar"} for e in list_events(365) if hit(e["title"])]
+    out += [{"kind": "Habit", "text": h["name"], "panel": "habits"} for h in clean_habits(jload(HABITS, {}).get("items")) if hit(h["name"])]
+    if not edu:
+        out += [{"kind": "Snippet", "text": s["title"], "panel": "clipboard"} for s in clean_snippets(jload(SNIPS, {}).get("items")) if hit(s["title"] + " " + s["text"])]
+        try:
+            with open(NOTES, encoding="utf-8", errors="replace") as f:
+                out += [{"kind": "Note", "text": ln.strip()[:80], "panel": "notes"} for ln in f if ln.strip() and hit(ln)][:3]
+        except OSError:
+            pass
+        out += find_files(words)
+    return out[:limit]
+
+
+def open_path(path):
+    """Open a file from the home folder with its usual app. Only ordinary files inside the home folder."""
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return False
+    real, root = os.path.realpath(path), os.path.realpath(FINDROOT)
+    if not real.startswith(root + os.sep) or not os.path.isfile(real):
+        return False
+    return spawn(["xdg-open", real])
+
+
+# ---------- screen size and keyboard layout ----------
+def parse_layouts(text):
+    out, on = [], False
+    for ln in text.splitlines():
+        if ln.startswith("!"):
+            on = ln.split()[1:2] == ["layout"]
+        elif on and ln.strip():
+            code, _, name = ln.strip().partition(" ")
+            if re.fullmatch(r"[a-z0-9_]{2,10}", code) and name.strip():
+                out.append((code, name.strip()))
+    return out
+
+
+def list_layouts():
+    try:
+        with open(KB_FILE, encoding="utf-8", errors="replace") as f:
+            found = parse_layouts(f.read())
+    except OSError:
+        found = []
+    return found or [("us", "English (US)"), ("gb", "English (UK)"), ("fr", "French"), ("de", "German"), ("es", "Spanish"), ("it", "Italian")]
+
+
+def set_scale(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return False
+    if isinstance(v, bool) or f not in SCALES:
+        return False
+    set_prefs({"scale": f})
+    run(["swaymsg", "output", "*", "scale", "%g" % f])
+    return True
+
+
+def set_layout(code):
+    if not isinstance(code, str) or code not in dict(list_layouts()):
+        return False
+    set_prefs({"layout": code})
+    run(["swaymsg", "input", "type:keyboard", "xkb_layout", code])
+    return True
+
+
+def apply_display_prefs():
+    pr = jload(PREFS, {})
+    if pr.get("scale") in SCALES:
+        run(["swaymsg", "output", "*", "scale", "%g" % pr["scale"]])
+    if isinstance(pr.get("layout"), str) and pr["layout"] in dict(list_layouts()):
+        run(["swaymsg", "input", "type:keyboard", "xkb_layout", pr["layout"]])
+
+
+# ---------- backup and restore (settings and personal data; never passwords, PINs or limits) ----------
+BACKUP_MEMBER = re.compile(r"^(xshell-config/(todos|reminders|events|snippets|focus|prefs)\.json|xshell-config/wallpaper-[0-9]{10,}\.(jpg|png)|notes\.txt)$")
+BACKUP_NAME = re.compile(r"^EDUDB8OS-backup-[0-9]{8}-[0-9]{6}\.tar\.gz$")
+
+
+def _backup_files():
+    return {"todos": TODOS, "reminders": REMIND, "events": EVENTS, "snippets": SNIPS, "focus": FOCUS, "prefs": PREFS}, os.path.dirname(PREFS)
+
+
+def make_backup(now=None):
+    """Pack to-dos, reminders, events, snippets, notes, appearance and the uploaded wallpaper into one .tar.gz. Returns (path, files) or None."""
+    files, conf = _backup_files()
+    entries = [(f"xshell-config/{k}.json", p) for k, p in files.items() if os.path.isfile(p)]
+    try:
+        entries += [(f"xshell-config/{n}", os.path.join(conf, n)) for n in sorted(os.listdir(conf)) if re.fullmatch(r"wallpaper-[0-9]{10,}\.(jpg|png)", n)]
+    except OSError:
+        pass
+    if os.path.isfile(NOTES):
+        entries.append(("notes.txt", NOTES))
+    if not entries:
+        return None
+    os.makedirs(BACKUPDIR, exist_ok=True)
+    dest = os.path.join(BACKUPDIR, time.strftime("EDUDB8OS-backup-%Y%m%d-%H%M%S.tar.gz", time.localtime(now or time.time())))
+    with tarfile.open(dest, "w:gz") as t:
+        for arc, p in entries:
+            t.add(p, arcname=arc, recursive=False)
+    return dest, len(entries)
+
+
+def list_backups():
+    found, seen = [], set()
+    for folder in [BACKUPDIR] + deb_dirs():
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(folder, n)
+            if BACKUP_NAME.match(n) and p not in seen and os.path.isfile(p) and not os.path.islink(p):
+                seen.add(p)
+                found.append((os.stat(p).st_mtime, {"path": p, "name": n, "mb": round(os.path.getsize(p) / 2**20, 2)}))
+    return [x for _, x in sorted(found, key=lambda t: -t[0])][:30]
+
+
+def restore_backup(path):
+    """Put a backup back. Only the known file names are accepted, each is checked, and nothing is ever extracted by path."""
+    real = os.path.realpath(path) if isinstance(path, str) else None
+    if not real or real not in {os.path.realpath(b["path"]) for b in list_backups()}:
+        return None
+    files, conf = _backup_files()
+    dest = {f"xshell-config/{k}.json": p for k, p in files.items()}
+    dest["notes.txt"] = NOTES
+    done = 0
+    try:
+        with tarfile.open(real, "r:gz") as t:
+            for m in t.getmembers():
+                if not m.isfile() or m.size > 20 * 2**20 or not BACKUP_MEMBER.match(m.name):
+                    continue
+                data = t.extractfile(m).read()
+                if m.name.endswith(".json"):
+                    try:
+                        json.loads(data)
+                    except ValueError:
+                        continue
+                target = dest.get(m.name) or os.path.join(conf, os.path.basename(m.name))
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with open(target + ".restore", "wb") as f:
+                    f.write(data)
+                os.replace(target + ".restore", target)
+                done += 1
+    except (tarfile.TarError, OSError, EOFError):
+        return None
+    return done
+
+
+# ---------- system information and cleanup ----------
+def release_label():
+    try:
+        with open(os.path.join(WEB, "RELEASE")) as f:
+            return f.read().strip()[:40]
+    except OSError:
+        return ""
+
+
+def parse_meminfo(text):
+    out = {}
+    for ln in text.splitlines():
+        k, _, v = ln.partition(":")
+        p = v.split()
+        if p and p[0].isdigit():
+            out[k.strip()] = int(p[0])
+    return out
+
+
+def sysinfo():
+    try:
+        with open("/proc/meminfo") as f:
+            mi = parse_meminfo(f.read())
+    except OSError:
+        mi = {}
+
+    def disk(p):
+        try:
+            st = os.statvfs(p)
+            return {"total_gb": round(st.f_blocks * st.f_frsize / 2**30, 1), "free_gb": round(st.f_bavail * st.f_frsize / 2**30, 1)}
+        except OSError:
+            return {"total_gb": 0, "free_gb": 0}
+    try:
+        with open("/proc/uptime") as f:
+            up = float(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        up = 0
+    return {"mem_total_mb": mi.get("MemTotal", 0) // 1024, "mem_free_mb": mi.get("MemAvailable", mi.get("MemFree", 0)) // 1024,
+            "disk": disk("/"), "home": disk(os.path.expanduser("~")), "load": [round(x, 2) for x in os.getloadavg()],
+            "cpus": os.cpu_count() or 1, "uptime_min": int(up // 60), "kernel": platform.release(), "release": release_label(),
+            "version": local_ver(), "live": os.path.isdir("/run/live/medium")}
+
+
+def dir_mb(path, cap=50000):
+    total, n = 0, 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            n += 1
+            if n > cap:
+                return round(total / 2**20, 1)
+            try:
+                total += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    return round(total / 2**20, 1)
+
+
+def cleanup_sizes():
+    return {"trash": dir_mb(TRASH), "thumbs": dir_mb(THUMBS), "apt": dir_mb("/var/cache/apt/archives")}
+
+
+def _empty_dir(path, allowed_name):
+    """Delete what is inside the Trash or thumbnail folder. Refuses any other folder or a link."""
+    if os.path.basename(path.rstrip("/")) != allowed_name or os.path.islink(path) or not os.path.isdir(path) or len(os.path.realpath(path).split("/")) < 4:
+        return False
+    for entry in os.listdir(path):
+        p = os.path.join(path, entry)
+        if os.path.islink(p) or os.path.isfile(p):
+            os.remove(p)
+        else:
+            shutil.rmtree(p, ignore_errors=True)
+    return True
+
+
+def do_cleanup(what):
+    if what == "trash":
+        return _empty_dir(TRASH, "Trash")
+    if what == "thumbs":
+        return _empty_dir(THUMBS, "thumbnails")
+    if what == "apt":
+        return subprocess.run(["sudo", "-n", "apt-get", "clean"], capture_output=True, timeout=300).returncode == 0
+    return False
+
+
+# ---------- temporary website unblocking (Kids Mode, with the Limit PIN) ----------
+def temp_sites(cfg, now=None):
+    now = now or time.time()
+    return {h: t for h, t in (cfg.get("temp_sites") or {}).items() if isinstance(h, str) and isinstance(t, (int, float)) and t > now}
+
+
+def grant_site(site, minutes, now=None):
+    """Allow one website for 5 to 480 minutes."""
+    v, n, now = _site(site), _clamp(minutes, 5, 480, -1), now or time.time()
+    if not v or n < 0:
+        return False
+    cfg = jload(EDUCFG, {})
+    ts = temp_sites(cfg, now)
+    ts[v] = max(ts.get(v, 0), now + n * 60)
+    cfg["temp_sites"] = dict(sorted(ts.items(), key=lambda kv: -kv[1])[:20])
+    jsave(EDUCFG, cfg)
+    sync_lists(cfg, now)
+    notify(f"🌐 {v} is allowed until {time.strftime('%H:%M', time.localtime(ts[v]))}.")
+    return True
+
+
+def prune_temp_sites(now=None):
+    """Take websites off the allowed list when their time is up."""
+    cfg = jload(EDUCFG, {})
+    if len(temp_sites(cfg, now)) == len(cfg.get("temp_sites") or {}):
+        return False
+    cfg["temp_sites"] = temp_sites(cfg, now)
+    jsave(EDUCFG, cfg)
+    sync_lists(cfg, now)
+    return True
+
+
+def run(cmd, timeout=15):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        return None
+
+
+def wifi_list():
+    r = run(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list"], 20)
+    seen = {}
+    for ln in (r.stdout.splitlines() if r and r.returncode == 0 else []):
+        parts = re.split(r"(?<!\\):", ln)
+        if len(parts) < 4 or not parts[1]:
+            continue
+        n = {"ssid": parts[1].replace("\\:", ":"), "signal": int(parts[2] or 0), "secure": parts[3] not in ("", "--"), "active": parts[0] == "*"}
+        if n["ssid"] not in seen or n["signal"] > seen[n["ssid"]]["signal"]:
+            seen[n["ssid"]] = n
+    return sorted(seen.values(), key=lambda n: -n["signal"])[:15]
+
+
+def wifi_connect(ssid, pw):
+    if not 1 <= len(ssid) <= 32 or ssid.startswith("-") or len(pw) > 63 or any(ord(c) < 32 for c in ssid + pw):
+        return False
+    r = run(["nmcli", "device", "wifi", "connect", ssid] + (["password", pw] if pw else []), 45)
+    return bool(r and r.returncode == 0)
+
+
+def volume(setv=None):
+    if setv is not None:
+        run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{max(0, min(100, int(setv))) / 100:.2f}"])
+    r = run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+    m = re.search(r"([0-9.]+)", r.stdout) if r and r.returncode == 0 else None
+    return round(float(m.group(1)) * 100) if m else None
+
+
+def brightness(setv=None):
+    if setv is not None:
+        run(["brightnessctl", "set", f"{max(5, min(100, int(setv)))}%"])
+    r = run(["brightnessctl", "-m"])
+    m = re.search(r",(\d+)%", r.stdout) if r and r.returncode == 0 else None
+    return int(m.group(1)) if m else None
+
+
+def bind_keys():
+    for b in ("Print exec /usr/local/bin/xshell-shot", "XF86AudioRaiseVolume exec wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+",
+              "XF86AudioLowerVolume exec wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-", "XF86AudioMute exec wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
+              "XF86MonBrightnessUp exec brightnessctl set 5%+", "XF86MonBrightnessDown exec brightnessctl set 5%-"):
+        run(["swaymsg", "bindsym " + b])
+
+
+def _site(v):
+    v = str(v).strip().lower()
+    v = v[4:] if v.startswith("www.") else v
+    return v if SITE.match(v) else None
+
+
+def sync_lists(cfg=None, now=None):
+    """Write the parent's allow/block lists (and any temporarily unblocked sites) where the proxy reads them."""
+    cfg = jload(EDUCFG, {}) if cfg is None else cfg
+    for name, key in (("extra-allow", "sites"), ("extra-block", "blocked")):
+        lst = [x for x in cfg.get(key, []) if isinstance(x, str)]
+        if key == "sites":
+            lst += [h for h in temp_sites(cfg, now) if h not in lst]
+        put("/etc/xfceproxy/" + name, ("\n".join(lst) + ("\n" if lst else "")).encode(), 0o644)
+
+
+def parent_action(action, value):
+    cfg = jload(EDUCFG, {})
+    lists = {"sites": [x for x in cfg.get("sites", []) if isinstance(x, str)],
+             "blocked": [x for x in cfg.get("blocked", []) if isinstance(x, str)]}
+    sync = False
+    if action == "limit":           # legacy single limit
+        cfg["limit"] = _clamp(value, 5, 180, EDU_MIN)
+        cfg.pop("limit_weekday", None)
+        cfg.pop("limit_weekend", None)
+    elif action == "limits":
+        if not isinstance(value, dict):
+            return False
+        for k in ("weekday", "weekend"):
+            if k in value:
+                cfg["limit_" + k] = _clamp(value[k], 0, 300, EDU_MIN)
+    elif action == "bonus":         # extra Firefox minutes for today only (0 removes them)
+        n = _clamp(value, 0, 120, -1)
+        if n < 0:
+            return False
+        cfg["bonus"] = {"date": time.strftime("%Y-%m-%d"), "min": min(240, bonus_today(cfg) + n) if n else 0}
+    elif action == "hours":
+        if not isinstance(value, dict) or not TIME.match(str(value.get("start", ""))) or not TIME.match(str(value.get("end", ""))):
+            return False
+        cfg["hours"] = {"enabled": bool(value.get("enabled")), "apps": bool(value.get("apps")),
+                        "start": value["start"], "end": value["end"]}
+    elif action in ("add", "remove", "block", "unblock"):
+        v = _site(value)
+        if not v:
+            return False
+        key = "sites" if action in ("add", "remove") else "blocked"
+        lst = lists[key]
+        if action in ("add", "block") and v not in lst:
+            lst.append(v)
+        elif action in ("remove", "unblock"):
+            lst = [x for x in lst if x != v]
+        cfg[key] = lst[:50]
+        sync = True
+    elif action in ("hide", "show"):
+        if not isinstance(value, str) or not DESK.match(value):
+            return False
+        hid = [x for x in cfg.get("hidden_apps", []) if isinstance(x, str) and x != value]
+        cfg["hidden_apps"] = (hid + [value] if action == "hide" else hid)[:200]
+    elif action == "installs":
+        cfg["installs"] = bool(value)
+    elif action == "reward":
+        cfg["reward_min"] = _clamp(value, 0, 30, 0)
+    elif action in ("applimit_set", "applimit_remove", "applimit_pin"):
+        return applimit_action("edu", action.split("_")[1], value)
+    elif action not in ("get", "activity"):
+        return False
+    if sync:
+        sync_lists({**cfg})
+    jsave(EDUCFG, cfg)
+    return True
+
+
+def parent_state():
+    cfg = jload(EDUCFG, {})
+    return {"limit": edu_limit(cfg), "limit_weekday": base_limit(cfg, False), "limit_weekend": base_limit(cfg, True),
+            "bonus": bonus_today(cfg), "used": int(usage()["sec"] // 60), "hours": hours_cfg(cfg),
+            "sites": cfg.get("sites", []), "blocked": cfg.get("blocked", []), "installs": installs_allowed(), "applimits": applimits_state("edu"),
+            "reward_min": _clamp(cfg.get("reward_min", 0), 0, 30, 0),
+            "temp_sites": [{"host": h, "until": time.strftime("%H:%M", time.localtime(t))} for h, t in sorted(temp_sites(cfg).items())],
+            "apps": [{"id": a["id"], "name": a["name"], "hidden": a["hidden"]} for a in apps(True)]}
+
+
+def activity_summary():
+    """Today's sites from the proxy log (host names only, never page addresses): visited and blocked."""
+    today, seen, blocked = time.strftime("%Y-%m-%d"), {}, {}
+    try:
+        with open(PLOG, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 3 * 2**20))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return {"available": False, "visited": [], "blocked": []}
+    for ln in lines:
+        p = ln.split(" ", 4)
+        if len(p) < 5 or p[0] != today or p[3] in ("APP", "APP-PROXY", "ERROR"):
+            continue
+        host = re.sub(r":\d+$", "", p[4].split("/")[0] if p[3] not in ("CONNECT", "BLOCK") else p[4]).lower()
+        if not host or host.endswith(".app.local") or host in ("localhost", "127.0.0.1"):
+            continue
+        d = blocked if p[3] == "BLOCK" else seen
+        d[host] = d.get(host, 0) + 1
+    top = lambda d: [{"host": h, "n": n} for h, n in sorted(d.items(), key=lambda kv: -kv[1])[:30]]
+    return {"available": True, "visited": top(seen), "blocked": top(blocked)}
+
+
+def spawn(cmd):
+    try:
+        subprocess.run(["swaymsg", "workspace", "number", "2"], capture_output=True)
+    except FileNotFoundError:
+        pass
+    try:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except OSError:
+        return False
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def out(self, code, body, ctype="application/json"):
+        b = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self.out(200, {"ok": True})
+        self.out(404, {"error": "not found"})
+
+    def do_POST(self):
+        h = self.headers
+        if (h.get("Host") != f"127.0.0.1:{PORT}" or h.get("Origin") != f"http://127.0.0.1:{PORT}"
+                or not secrets.compare_digest(h.get("X-Token", ""), TOKEN)):
+            return self.out(403, {"error": "forbidden"})
+        try:
+            d = json.loads(self.rfile.read(min(int(h.get("Content-Length", 0)), 200000)) or b"{}")
+        except Exception:
+            return self.out(400, {"error": "bad request"})
+        p = self.path
+        if p == "/api/account":
+            a = load_acc()
+            return self.out(200, {"name": a["name"] if a else None, "mode": a.get("mode", "work") if a else "work", "live": os.path.isdir("/run/live/medium")})
+        if p == "/api/setup":
+            name, pw = str(d.get("name", "")).strip(), str(d.get("password", ""))
+            if load_acc() or not NAME.match(name) or not 4 <= len(pw) <= 128 or any(c in pw for c in "\r\n\0"):
+                return self.out(400, {"ok": False})
+            md = d.get("mode", "work")
+            if md not in ("work", "edu"):
+                return self.out(400, {"ok": False})
+            salt = secrets.token_hex(16)
+            save_acc({"name": name, "mode": md, "salt": salt, "hash": hash_pw(pw, salt)})
+            apply_mode(md)
+            if not os.environ.get("XSHELL_NO_CHPASSWD"):
+                subprocess.run(["sudo", "-n", "chpasswd"], input=f"{getpass.getuser()}:{pw}\n", text=True, capture_output=True)
+            return self.out(200, {"ok": True})
+        if p == "/api/login":
+            a = load_acc()
+            ok, locked = check_pw(d.get("password", ""))
+            return self.out(200, {"ok": ok, "locked": locked})
+        if p == "/api/update/check":
+            lv, rv = local_ver(), remote_ver()
+            return self.out(200, {"local": lv, "remote": rv, "available": rv is not None and rv > lv, "release": release_label()})
+        if p == "/api/update/install":
+            try:
+                return self.out(200, do_update())
+            except Exception as e:
+                return self.out(200, {"ok": False, "msg": "Update failed: " + str(e)[:80]})
+        if p == "/api/shutdown":
+            self.out(200, {"ok": True})
+            if not os.environ.get("XSHELL_DRY"):
+                threading.Thread(target=shutdown, daemon=True).start()
+            return
+        if p == "/api/kill":
+            self.out(200, {"ok": True})
+            if not os.environ.get("XSHELL_DRY"):
+                kill()
+            return
+        if p == "/api/apps":
+            return self.out(200, apps())
+        if p == "/api/launch":
+            edu = mode() == "edu"
+            cfg = jload(EDUCFG, {}) if edu else {}
+            if edu and not in_hours(cfg) and (hours_cfg(cfg)["apps"] or "url" in d):
+                return self.out(200, {"ok": False, "msg": "It is bedtime. Apps open again at " + hours_cfg(cfg)["start"] + "."})
+            did = {"foot": "foot.desktop", "files": "pcmanfm.desktop", "software": "org.gnome.Software.desktop"}.get(d.get("cmd")) or (d["id"] if isinstance(d.get("id"), str) else None) \
+                or ("firefox-esr.desktop" if "url" in d else None)
+            if did and did in focus_blocklist():
+                return self.out(200, {"ok": False, "msg": f"Focus mode is on, so {(desktop_index().get(did) or {}).get('name', 'that app')} is paused until your session ends."})
+            if did and app_time_up("edu" if edu else "work", did):
+                return self.out(200, {"ok": False, "msg": f"Time is up for {(desktop_index().get(did) or {}).get('name', 'that app')} today. Tap More time to ask for extra."})
+            if d.get("cmd") == "install":
+                if edu or not os.path.isdir("/run/live/medium"):
+                    return self.out(200, {"ok": False, "msg": "The installer is only available in Work Mode from the live USB."})
+                env = [f"XDG_RUNTIME_DIR={os.environ.get('XDG_RUNTIME_DIR', '/run/user/1000')}",
+                       f"WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY', 'wayland-1')}", "QT_QPA_PLATFORM=wayland"]
+                ok = spawn(["sudo", "-n", "env", *env, "calamares"])
+            elif d.get("cmd") in CMDS and not (edu and d["cmd"] in ("foot", "software")):
+                if not shutil.which(CMDS[d["cmd"]][0]):
+                    return self.out(200, {"ok": False, "msg": "GNOME Software is not installed. Install it from the App Store (Utilities)."})
+                ok = spawn(CMDS[d["cmd"]])
+            elif d.get("id") in {a["id"] for a in apps()}:
+                ok = spawn(["gtk-launch", d["id"]])
+            elif "url" in d and (d["url"] == "" or URL.match(d["url"])):
+                if edu and usage()["sec"] >= edu_limit() * 60:
+                    return self.out(200, {"ok": False, "msg": "Firefox time is up for today. Tap More time to ask for extra."})
+                ok = spawn(["firefox-esr", "--new-window", d["url"] or "http://home.app.local/"])
+            else:
+                return self.out(400, {"error": "bad target"})
+            return self.out(200, {"ok": ok})
+        if p == "/api/refresh":
+            r = subprocess.run(["sudo", "-n", "apt-get", "update"], capture_output=True, text=True, timeout=300)
+            return self.out(200, {"ok": r.returncode == 0})
+        if p == "/api/search":
+            q = str(d.get("q", "")).strip()
+            if mode() == "edu":   # kids can only browse the approved list (and only if the parent allows installs)
+                if not installs_allowed():
+                    return self.out(200, [])
+                return self.out(200, [{"name": n, "desc": t} for n, t in EDU_PKGS.items() if q.lower() in (n + t).lower()])
+            if not QRY.match(q):
+                return self.out(200, [])
+            r = subprocess.run(["apt-cache", "search", *q.split()], capture_output=True, text=True, timeout=60)
+            res = []
+            for ln in r.stdout.splitlines()[:25]:
+                n, _, desc = ln.partition(" - ")
+                res.append({"name": n, "desc": desc})
+            return self.out(200, res)
+        if p == "/api/install":
+            pkg = str(d.get("pkg", ""))
+            if not PKG.match(pkg) or (mode() == "edu" and (pkg not in EDU_PKGS or not installs_allowed())):
+                return self.out(400, {"ok": False})
+            r = subprocess.run(["sudo", "-n", "apt-get", "install", "-y", "--", pkg], capture_output=True, text=True, timeout=1800)
+            return self.out(200, {"ok": r.returncode == 0, "log": r.stdout[-400:] + r.stderr[-400:]})
+        if p == "/api/catalog":
+            edu = mode() == "edu"
+            names = [a["name"] for c in catalog(edu, set()) for a in c["apps"]]
+            return self.out(200, catalog(edu, installed_pkgs(names) if names else set()))
+        if p == "/api/uninstall":
+            pkg = str(d.get("pkg", ""))
+            if mode() == "edu" or pkg not in catalog_names():      # only catalog apps, and not in EDU Mode
+                return self.out(400, {"ok": False})
+            r = subprocess.run(["sudo", "-n", "apt-get", "remove", "-y", "--", pkg], capture_output=True, text=True, timeout=1800)
+            desktop_index(True)
+            return self.out(200, {"ok": r.returncode == 0, "log": r.stdout[-400:] + r.stderr[-400:]})
+        if p == "/api/moretime/options":
+            return self.out(200, {"pin_set": pin_is_set(), "targets": more_time_targets(mode())})
+        if p == "/api/moretime":
+            if not pin_is_set():
+                return self.out(200, {"ok": False, "msg": "No Limit PIN is set yet. Ask a parent to set one."})
+            ok, locked = check_pin(d.get("pin", ""))
+            if not ok:
+                return self.out(200, {"ok": False, "locked": locked, "msg": "Too many wrong tries. Please wait 5 minutes." if locked else "Wrong PIN."})
+            done = grant_more_time(mode(), str(d.get("target", "")), d.get("minutes"))
+            return self.out(200, {"ok": done, "msg": "" if done else "That limit cannot be extended."})
+        if p == "/api/habits":
+            return self.out(200, {"items": habits_view()})
+        if p == "/api/habits/add":
+            return self.out(200, {"ok": add_habit(d.get("name")) is not None})
+        if p == "/api/habits/toggle":
+            return self.out(200, {"ok": toggle_habit(d.get("id")) is not None})
+        if p == "/api/habits/delete":
+            delete_habit(d.get("id"))
+            return self.out(200, {"ok": True})
+        if p == "/api/info":
+            v = info_answer(d.get("expr", ""))
+            return self.out(200, {"ok": v is not None, "result": v})
+        if p == "/api/find":
+            return self.out(200, {"items": find_everything(d.get("q", ""), edu=mode() == "edu")})
+        if p == "/api/open":
+            if mode() == "edu":
+                return self.out(200, {"ok": False})
+            return self.out(200, {"ok": open_path(d.get("path"))})
+        if p == "/api/notify/history":
+            return self.out(200, {"items": notify_history(), "dnd": dnd_on(), "work": mode() == "work"})
+        if p == "/api/notify/clear":
+            clear_notifications()
+            return self.out(200, {"ok": True})
+        if p == "/api/display/scale":
+            return self.out(200, {"ok": set_scale(d.get("scale"))})
+        if p == "/api/keyboard":
+            pr = jload(PREFS, {})
+            return self.out(200, {"current": pr.get("layout", "us"), "layouts": [{"code": c, "name": n} for c, n in list_layouts()],
+                                  "scale": pr.get("scale", 1.0), "scales": list(SCALES)})
+        if p == "/api/keyboard/set":
+            return self.out(200, {"ok": set_layout(d.get("layout"))})
+        if p == "/api/shell/restart":
+            if not os.environ.get("XSHELL_DRY"):
+                threading.Timer(.6, lambda: run(["pkill", "-f", "python3 /usr/local/bin/[x]shell-ui"])).start()
+            return self.out(200, {"ok": True})
+        if p == "/api/events":
+            return self.out(200, {"items": list_events()})
+        if p == "/api/events/add":
+            return self.out(200, {"ok": add_event(d.get("title"), d.get("date"), d.get("time"), d.get("remind", 15)) is not None})
+        if p == "/api/events/delete":
+            delete_event(d.get("id"))
+            return self.out(200, {"ok": True})
+        if p == "/api/clip":
+            return self.out(200, {"items": clip_items() if mode() != "edu" else [], "available": bool(shutil.which("wl-paste")), "kids": mode() == "edu"})
+        if p == "/api/clip/clear":
+            jsave(CLIPF, {"items": []})
+            return self.out(200, {"ok": True})
+        if p == "/api/clip/copy":
+            kind, text = d.get("kind"), None
+            if kind == "history":
+                items = clip_items()
+                text = items[d["index"]] if isinstance(d.get("index"), int) and 0 <= d["index"] < len(items) else None
+            elif kind == "snippet":
+                sn = clean_snippets(jload(SNIPS, {}).get("items"))
+                text = sn[d["index"]]["text"] if isinstance(d.get("index"), int) and 0 <= d["index"] < len(sn) else None
+            elif kind == "text":
+                text = d.get("text") if isinstance(d.get("text"), str) else None
+            return self.out(200, {"ok": clip_copy(text, remember=kind != "text") if text else False})
+        if p == "/api/snippets":
+            return self.out(200, {"items": clean_snippets(jload(SNIPS, {}).get("items"))})
+        if p == "/api/snippets/save":
+            jsave(SNIPS, {"items": clean_snippets(d.get("items"))})
+            return self.out(200, {"ok": True})
+        if p == "/api/convert":
+            v = convert_units(d.get("expr", ""))
+            return self.out(200, {"ok": v is not None, "result": v})
+        if p == "/api/genpass":
+            return self.out(200, {"ok": True, "result": gen_password(d.get("length", 16))})
+        if p == "/api/backup/create":
+            if mode() == "edu":
+                return self.out(200, {"ok": False, "msg": "Backups are for Work Mode."})
+            r = make_backup()
+            return self.out(200, {"ok": bool(r), "path": r[0] if r else "", "files": r[1] if r else 0, "msg": "" if r else "There is nothing to back up yet."})
+        if p == "/api/backup/list":
+            return self.out(200, list_backups() if mode() != "edu" else [])
+        if p == "/api/backup/restore":
+            if mode() == "edu":
+                return self.out(200, {"ok": False, "msg": "Restoring is for Work Mode."})
+            n = restore_backup(d.get("path"))
+            return self.out(200, {"ok": bool(n), "files": n or 0, "msg": "" if n else "That backup could not be restored."})
+        if p == "/api/system":
+            return self.out(200, {**sysinfo(), "clean": cleanup_sizes()})
+        if p == "/api/system/clean":
+            if mode() == "edu":
+                return self.out(200, {"ok": False, "msg": "Cleaning is for Work Mode."})
+            return self.out(200, {"ok": do_cleanup(str(d.get("what", ""))), "clean": cleanup_sizes()})
+        if p == "/api/unblock":
+            if mode() != "edu":
+                return self.out(200, {"ok": False, "msg": "Website limits only apply in Kids Mode."})
+            if not pin_is_set():
+                return self.out(200, {"ok": False, "msg": "No Limit PIN is set yet. Ask a parent to set one."})
+            ok, locked = check_pin(d.get("pin", ""))
+            if not ok:
+                return self.out(200, {"ok": False, "locked": locked, "msg": "Too many wrong tries. Please wait 5 minutes." if locked else "Wrong PIN."})
+            done = grant_site(d.get("site"), d.get("minutes"))
+            return self.out(200, {"ok": done, "msg": "" if done else "That does not look like a website name."})
+        if p == "/api/notify":
+            return self.out(200, notifications_since(d.get("since")))
+        if p == "/api/reminders":
+            return self.out(200, {"items": sorted(clean_reminders(jload(REMIND, {}).get("items")), key=lambda i: i["at"])})
+        if p == "/api/reminders/add":
+            return self.out(200, {"ok": add_reminder(d.get("text"), d.get("minutes"), d.get("time")) is not None})
+        if p == "/api/reminders/delete":
+            delete_reminder(d.get("id"))
+            return self.out(200, {"ok": True})
+        if p == "/api/focus":
+            ok = focus_action(str(d.get("action", "status")), d.get("value"))
+            v = focus_view()
+            v["ok"] = ok
+            return self.out(200, v)
+        if p == "/api/todos/add":
+            items = clean_todos(jload(TODOS, {}).get("items")) + clean_todos([{"text": d.get("text"), "done": False}])
+            jsave(TODOS, {"items": clean_todos(items)})
+            return self.out(200, {"ok": True})
+        if p == "/api/todos":
+            return self.out(200, {"items": clean_todos(jload(TODOS, {}).get("items"))})
+        if p == "/api/todos/save":
+            jsave(TODOS, {"items": clean_todos(d.get("items"))})
+            return self.out(200, {"ok": True})
+        if p == "/api/calc":
+            v = safe_calc(d.get("expr", ""))
+            return self.out(200, {"ok": v is not None, "result": v})
+        if p == "/api/deb/list":
+            return self.out(200, list_debs())
+        if p == "/api/deb/info":
+            try:
+                return self.out(200, deb_info(d.get("path")))
+            except Exception as e:      # always say why, never just "not valid"
+                return self.out(200, {"ok": False, "reason": f"The file could not be checked ({type(e).__name__})."})
+        if p == "/api/deb/install":
+            if mode() == "edu":     # in EDU Mode only the parent (admin password) may install a .deb
+                ok, locked = check_pw(d.get("password", ""))
+                if not ok:
+                    return self.out(200, {"ok": False, "locked": locked, "msg": "Wrong password."})
+            try:
+                info = deb_info(d.get("path"))
+            except Exception as e:
+                info = {"ok": False, "reason": f"The file could not be checked ({type(e).__name__})."}
+            if not info["ok"]:
+                return self.out(200, {"ok": False, "msg": info["reason"] or "That file cannot be installed."})
+            if info["action"] == "downgrade" and not d.get("downgrade"):
+                return self.out(200, {"ok": False, "msg": f"A newer version ({info['installed']}) is already installed. Choose Downgrade to replace it."})
+            path = safe_deb(d.get("path"))
+            done, log = install_deb(path, info, bool(d.get("downgrade")))
+            return self.out(200, {"ok": done, "package": info["package"], "log": log,
+                                  "msg": "" if done else ("The install failed: " + apt_problem(log) if apt_problem(log) else "The install failed.")})
+        if p == "/api/mode":
+            a, m = load_acc(), d.get("mode")
+            ok, locked = check_pw(d.get("password", "")) if a and m in ("work", "edu") else (False, False)
+            if not ok:
+                return self.out(200, {"ok": False, "locked": locked})
+            a["mode"] = m
+            save_acc(a)
+            apply_mode(m)
+            return self.out(200, {"ok": True})
+        if p == "/api/edu":
+            cfg = jload(EDUCFG, {})
+            left = max(0, math.ceil((edu_limit(cfg) * 60 - usage()["sec"]) / 60))
+            return self.out(200, {"mode": mode(), "limit": edu_limit(cfg), "left": left,
+                                  "open": in_hours(cfg) if mode() == "edu" else True, "opens": hours_cfg(cfg)["start"]})
+        if p == "/api/tasks":
+            return self.out(200, tasks_info(mode() == "edu"))
+        if p == "/api/tasks/end":
+            try:
+                ok = end_task(int(d.get("pid", 0)), mode() == "edu")
+            except (TypeError, ValueError):
+                ok = False
+            return self.out(200, {"ok": ok})
+        if p == "/api/wifi/list":
+            return self.out(200, wifi_list())
+        if p == "/api/wifi/connect":
+            return self.out(200, {"ok": wifi_connect(str(d.get("ssid", "")), str(d.get("password", "")))})
+        if p in ("/api/volume", "/api/brightness"):
+            try:
+                v = (volume if p == "/api/volume" else brightness)(d.get("set"))
+            except (TypeError, ValueError):
+                v = None
+            return self.out(200, {"value": v})
+        if p == "/api/prefs":
+            return self.out(200, jload(PREFS, {}))
+        if p == "/api/prefs/set":
+            if set_prefs(d):
+                return self.out(200, {"ok": True})
+            return self.out(400, {"ok": False})
+        if p == "/api/wallpaper/list":
+            return self.out(200, list_images())
+        if p == "/api/notes":
+            try:
+                with open(NOTES, encoding="utf-8") as f:
+                    return self.out(200, {"text": f.read()})
+            except OSError:
+                return self.out(200, {"text": ""})
+        if p == "/api/notes/save":
+            os.makedirs(os.path.dirname(NOTES), exist_ok=True)
+            with open(NOTES, "w", encoding="utf-8") as f:
+                f.write(str(d.get("text", ""))[:100000])
+            return self.out(200, {"ok": True})
+        if p == "/api/screenshot":
+            os.makedirs(PICS, exist_ok=True)
+            r = run(["grim", os.path.join(PICS, time.strftime("screenshot-%Y%m%d-%H%M%S.png"))], 20)
+            return self.out(200, {"ok": bool(r and r.returncode == 0)})
+        if p == "/api/applimits":
+            ok, locked = check_pw(d.get("password", ""))
+            if not ok:
+                return self.out(200, {"ok": False, "locked": locked})
+            m = mode()
+            try:
+                ok = applimit_action(m, str(d.get("action", "get")), d.get("value"))
+            except Exception:
+                ok = False
+            st = applimits_state(m)
+            st["ok"] = ok
+            return self.out(200, st)
+        if p == "/api/parent":
+            if mode() != "edu":
+                return self.out(200, {"ok": False})
+            ok, locked = check_pw(d.get("password", ""))
+            if not ok:
+                return self.out(200, {"ok": False, "locked": locked})
+            action = str(d.get("action", ""))
+            try:
+                ok = parent_action(action, d.get("value"))
+            except Exception:
+                ok = False
+            st = parent_state()
+            st["ok"] = ok
+            if action == "activity":
+                st["activity"] = activity_summary()
+            return self.out(200, st)
+        self.out(404, {"error": "not found"})
+
+
+if __name__ == "__main__":
+    tp = os.environ.get("XSHELL_TOKEN", os.path.expanduser("~/.cache/xshell/token"))
+    os.makedirs(os.path.dirname(tp), mode=0o700, exist_ok=True)
+    with os.fdopen(os.open(tp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(TOKEN)
+    if load_acc():
+        apply_mode(mode())
+        if mode() == "edu" and not os.environ.get("XSHELL_NO_APPLY"):
+            try:
+                sync_lists()
+            except Exception:
+                pass
+    if not os.environ.get("XSHELL_NO_APPLY"):
+        bind_keys()
+        apply_display_prefs()
+    threading.Thread(target=edu_loop, daemon=True).start()
+    threading.Thread(target=ticker_loop, daemon=True).start()
+    if not os.environ.get("XSHELL_NO_APPLY"):
+        threading.Thread(target=clip_loop, daemon=True).start()
+    if not os.environ.get("XSHELL_NO_APPLY"):
+        threading.Thread(target=winbar_loop, daemon=True).start()
+    ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
